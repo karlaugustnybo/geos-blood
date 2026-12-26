@@ -33,6 +33,7 @@ typedef struct Shape {
     Layer dots, lines, areas;
     Box box;
     bool finite;
+    int dimension;        ///< Of the highest layer that has something, -1 if none has.
     _Atomic(void *) dots_index;
 } Shape;
 
@@ -63,6 +64,8 @@ struct GEOSGeom_t {
 
 typedef void (*GEOSMessageHandler)(const char *, ...);
 typedef void (*GEOSMessageHandler_r)(const char *, void *);
+
+typedef struct GEOSPrepGeom_t { const Geom *geometry; } GEOSPreparedGeometry;
 
 typedef struct GEOSContextHandle_HS {
     GEOSMessageHandler notice_old, error_old;

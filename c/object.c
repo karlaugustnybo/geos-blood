@@ -285,10 +285,17 @@ enum { INDEXED_EDGES_MIN = 65 };
 
 typedef struct { size_t dots, lines, line_points, polygons, rings, ring_points; } Census;
 
+/// Whether a line stays where it starts. Then it is a point to every algorithm.
+static bool is_spot(const Geom *g) {
+    if (g->type != LINE && g->type != RING) return g->type == POINT;
+    for (uint32_t i = 1; i < g->count; i++) if (g->xy[2 * i] != g->xy[0] || g->xy[2 * i + 1] != g->xy[1]) return false;
+    return true;
+}
+
 static void take_census(const Geom *g, Census *c) {
     if (is_collection(g)) { for (uint32_t i = 0; i < g->parts; i++) take_census(g->children[i], c); return; }
     if (g->count == 0) return;
-    if (g->type == POINT) { c->dots++; return; }
+    if (is_spot(g)) { c->dots++; return; }
     if (g->type != POLYGON) { c->lines++; c->line_points += g->count; return; }
     c->polygons++;
     c->ring_points += g->count;
@@ -307,7 +314,7 @@ static void fill_ring(Filler *f, const Geom *g) {
 static void fill(const Geom *g, Filler *dots, Filler *lines, Filler *areas) {
     if (is_collection(g)) { for (uint32_t i = 0; i < g->parts; i++) fill(g->children[i], dots, lines, areas); return; }
     if (g->count == 0) return;
-    if (g->type == POINT) {
+    if (is_spot(g)) {
         memcpy(dots->points + 2 * dots->point++, g->xy, 16);
     } else if (g->type != POLYGON) {
         fill_ring(lines, g);
@@ -353,13 +360,14 @@ static Shape *shape_new(const Geom *g) {
     char *memory = (char *)(shape + 1);
     shape->box = box_of(g);
     shape->finite = is_finite(g);
+    shape->dimension = c.polygons ? 2 : c.lines ? 1 : c.dots ? 0 : -1;
     Layer none = { .rings = NO_OFFSETS, .ring_offsets = 1, .polygons = NO_OFFSETS, .polygon_offsets = 1 };
     shape->dots = shape->lines = shape->areas = none;
     if (is_flat && g->count) {
-        Layer *layer = g->type == POINT ? &shape->dots : g->type == POLYGON ? &shape->areas : &shape->lines;
+        Layer *layer = c.dots ? &shape->dots : g->type == POLYGON ? &shape->areas : &shape->lines;
         layer->points = g->xy;
-        layer->point_count = g->count;
-        if (g->type != POINT) {
+        layer->point_count = c.dots ? 1 : g->count;
+        if (!c.dots) {
             layer->rings = g->type == POLYGON ? g->offsets : g->span;
             layer->ring_offsets = g->one[1] + 1;
             layer->polygons = g->one;

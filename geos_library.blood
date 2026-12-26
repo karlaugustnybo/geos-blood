@@ -65,3 +65,90 @@ pub fn index_build(
 pub fn dots_index(points: [geometry.Point], mut boxes: [geometry.Box], mut items: [u64]) {
     geometry.box_tree_build([geometry.box_of_segment(p, p) for p in points], [i for i in 0..points.len()], mut boxes, mut items)
 }
+
+/// A goal comes as one number for each half, with 4 bits for each cell from the lowest on: its dimension plus 1.
+priv fn dimensions_of(packed: u64) -> [i32; 9] {
+    let cells: [i32; 9] = [0; 9]
+    for i in 0u64..9 { cells[i] = ((packed >> (4 * i)) & 15).to_i32() - 1 }
+    cells
+}
+
+/// The matrix in the same form.
+@export("geos_relate")
+pub fn relate(
+    a_dot_points: [geometry.Point], a_dot_rings: [u64], a_dot_polygons: [u64], a_dot_boxes: [geometry.Box], a_dot_items: [u64],
+    a_line_points: [geometry.Point], a_line_rings: [u64], a_line_polygons: [u64], a_line_boxes: [geometry.Box], a_line_items: [u64],
+    a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64],
+    a_bounds: [geometry.Box],
+    b_dot_points: [geometry.Point], b_dot_rings: [u64], b_dot_polygons: [u64], b_dot_boxes: [geometry.Box], b_dot_items: [u64],
+    b_line_points: [geometry.Point], b_line_rings: [u64], b_line_polygons: [u64], b_line_boxes: [geometry.Box], b_line_items: [u64],
+    b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64],
+    b_bounds: [geometry.Box],
+    any: u64, all: u64
+) -> u64 {
+    let a = geometry.Shape.new(
+        a_dot_points, geometry.BoxTree.view_of(a_dot_boxes, a_dot_items)
+        geometry.Area.new(a_line_points, a_line_rings, a_line_polygons, a_bounds[0], a_line_boxes, a_line_items)
+        geometry.Area.new(a_area_points, a_area_rings, a_area_polygons, a_bounds[0], a_area_boxes, a_area_items), a_bounds[0]
+    )
+    let b = geometry.Shape.new(
+        b_dot_points, geometry.BoxTree.view_of(b_dot_boxes, b_dot_items)
+        geometry.Area.new(b_line_points, b_line_rings, b_line_polygons, b_bounds[0], b_line_boxes, b_line_items)
+        geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, b_bounds[0], b_area_boxes, b_area_items), b_bounds[0]
+    )
+    let cells = geometry.relate(a, b, geometry.Goal { any: dimensions_of(any), all: dimensions_of(all) })
+    let packed: u64 = 0
+    for i in 0u64..9 { packed = packed | ((cells[i] + 1).to_u64() << (4 * i)) }
+    packed
+}
+
+/// Whether polygons share a point.
+@export("geos_areas_intersect")
+pub fn areas_intersect(
+    a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64], a_bounds: [geometry.Box]
+    b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64], b_bounds: [geometry.Box]
+) -> u64 {
+    let a = geometry.Area.new(a_area_points, a_area_rings, a_area_polygons, a_bounds[0], a_area_boxes, a_area_items)
+    let b = geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, b_bounds[0], b_area_boxes, b_area_items)
+    if geometry.intersects(a, b) { 1 } else { 0 }
+}
+
+/// Whether all of the second polygons is in the first.
+@export("geos_areas_cover")
+pub fn areas_cover(
+    a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64], a_bounds: [geometry.Box]
+    b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64], b_bounds: [geometry.Box]
+) -> u64 {
+    let a = geometry.Area.new(a_area_points, a_area_rings, a_area_polygons, a_bounds[0], a_area_boxes, a_area_items)
+    let b = geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, b_bounds[0], b_area_boxes, b_area_items)
+    if geometry.covers(a, b) { 1 } else { 0 }
+}
+
+/// Where a point is in polygons: 0 inside, 1 on the boundary, 2 outside.
+@export("geos_locate")
+pub fn locate(
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64], bounds: [geometry.Box]
+    x: f64, y: f64
+) -> u64 {
+    match geometry.locate(geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), geometry.Point { x: x, y: y }) {
+        .Inside => 0
+        .Boundary => 1
+        .Outside => 2
+    }
+}
+
+/// The same in a geometry of any type.
+@export("geos_part_at")
+pub fn part_at(
+    dot_points: [geometry.Point], dot_rings: [u64], dot_polygons: [u64], dot_boxes: [geometry.Box], dot_items: [u64],
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box],
+    x: f64, y: f64
+) -> u64 {
+    geometry.part_at(geometry.Shape.new(
+        dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
+        geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
+    ), geometry.Point { x: x, y: y })
+}

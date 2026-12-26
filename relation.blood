@@ -1,0 +1,515 @@
+// How two geometries of any type lie to each other: the nine dimensions of the DE-9IM matrix.
+//
+// Every decision is an orientation or a comparison of input coordinates. Where the lines and boundaries of two
+// geometries meet at an input point, all edges there are sorted around it, and that says everything of what is
+// near it. Where two edges cross between their ends, their types say it. What meets nothing is on one side as a
+// whole, so one point of it is enough.
+namespace geometry
+
+/// A geometry of any type, its points, lines and polygons apart, none of them empty.
+@derive(Copy)
+pub struct Shape {
+    pub dots: [Point]
+    dots_tree: BoxTree
+    /// Each line is a polygon of one ring, which need not be closed.
+    pub lines: Area
+    pub areas: Area
+    pub bounds: Box
+}
+
+@inline
+pub fn Shape.new(dots: [Point], dots_tree: BoxTree, lines: Area, areas: Area, bounds: Box) -> Shape {
+    Shape { dots: dots, dots_tree: dots_tree, lines: lines, areas: areas, bounds: bounds }
+}
+
+pub fn Shape.is_empty(shape: Shape) -> bool { shape.dots.len() == 0 && shape.lines.is_empty() && shape.areas.is_empty() }
+
+/// The parts of a geometry that a point can be in, in the order of the matrix.
+pub const INTERIOR: u64 = 0
+pub const BOUNDARY: u64 = 1
+pub const EXTERIOR: u64 = 2
+
+/// When enough is known: as soon as any cell reaches its dimension in `any`, or all reach theirs in `all`.
+/// Cells are in reading order, with -1 for empty.
+@derive(Copy)
+pub struct Goal {
+    pub any: [i32; 9]
+    pub all: [i32; 9]
+}
+
+/// Larger than every dimension: never reached.
+pub const NEVER: i32 = 3
+
+const LINE_KIND: u64 = 0
+const AREA_KIND: u64 = 1
+/// What a line or ring has met: a boundary of the other geometry, or a line of it at an input point.
+const MET_AREA: u8 = 1
+const MET_LINE: u8 = 2
+
+/// An edge that leaves a point, as seen from there.
+@derive(Copy)
+priv struct Ray {
+    target: Point
+    /// 0 for the first geometry and 1 for the second.
+    owner: u64
+    kind: u64
+    /// Of a boundary, whether the interior is on the left.
+    interior_left: bool
+}
+
+priv struct Work {
+    goal: Goal
+    cells: [i32; 9]
+    done: bool
+    /// Ends of lines where an odd number of them end, which are their boundary. In order, for each geometry.
+    ends: [Vec<Point>; 2]
+    /// For each geometry, what each of its lines and each of its rings has met.
+    lines_met: [Vec<u8>; 2]
+    rings_met: [Vec<u8>; 2]
+    rays: Vec<Ray>
+}
+
+/// The dimension of what each part of `a` has in common with each part of `b`, -1 for nothing. The polygons of
+/// one geometry must be valid together. If the goal ends the work early, some cells may be too low.
+pub fn relate(a: Shape, b: Shape, goal: Goal) -> [i32; 9] {
+    let work = Work {
+        goal: goal, cells: [-1; 9], done: false
+        ends: [line_ends(a.lines), line_ends(b.lines)]
+        lines_met: [marks_for(a.lines), marks_for(b.lines)]
+        rings_met: [marks_for(a.areas), marks_for(b.areas)]
+        rays: []
+    }
+    mark(mut work, EXTERIOR, EXTERIOR, 2)
+    if boxes_meet(a.bounds, b.bounds) {
+        look_first(a, b, 0, mut work)
+        if work.done { return work.cells }
+        look_first(b, a, 1, mut work)
+        if work.done { return work.cells }
+        let common = box_common(a.bounds, b.bounds)
+        compare_edges(a, b, AREA_KIND, AREA_KIND, common, mut work)
+        if work.done { return work.cells }
+        compare_edges(a, b, LINE_KIND, AREA_KIND, common, mut work)
+        if work.done { return work.cells }
+        compare_edges(a, b, AREA_KIND, LINE_KIND, common, mut work)
+        if work.done { return work.cells }
+        compare_edges(a, b, LINE_KIND, LINE_KIND, common, mut work)
+        if work.done { return work.cells }
+    }
+    place_rest(a, b, 0, mut work)
+    if work.done { return work.cells }
+    place_rest(b, a, 1, mut work)
+    work.cells
+}
+
+/// The location of `p` in a geometry: a row or column of the matrix.
+pub fn part_at(shape: Shape, p: Point) -> u64 {
+    if !shape.areas.is_empty() {
+        match locate(shape.areas, p) {
+            .Inside => { return INTERIOR }
+            .Boundary => { return BOUNDARY }
+            .Outside => {}
+        }
+    }
+    if !shape.lines.is_empty() {
+        let part = part_of_lines_at(shape.lines, p)
+        if part != EXTERIOR { return part }
+    }
+    if has_dot(shape, p) { INTERIOR } else { EXTERIOR }
+}
+
+/// The same for the lines alone. An end is boundary if an odd number of lines ends there.
+priv fn part_of_lines_at(lines: Area, p: Point) -> u64 {
+    let found = false
+    let odd = false
+    let here = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    if !boxes_meet(lines.bounds, here) { return EXTERIOR }
+    let cursor = lines.cursor(here)
+    while lines.next(mut cursor) is .Some(run) {
+        let edges = lines.edges_near(run, here)
+        while edges != 0 {
+            let i = run.start + edges.trailing_zeros()
+            edges = edges & (edges - 1)
+            if !on_segment(p, lines.points[i], lines.points[i + 1]) { continue }
+            found = true
+            if i == lines.rings[run.ring] && lines.points[i] == p { odd = !odd }
+            if i + 2 == lines.rings[run.ring + 1] && lines.points[i + 1] == p { odd = !odd }
+        }
+    }
+    if odd { BOUNDARY } else if found { INTERIOR } else { EXTERIOR }
+}
+
+pub fn has_dot(shape: Shape, p: Point) -> bool {
+    if shape.dots_tree.items.len() > 0 {
+        let cursor = shape.dots_tree.cursor(Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y })
+        return shape.dots_tree.next(mut cursor) < shape.dots_tree.items.len()
+    }
+    for dot in shape.dots { if dot == p { return true } }
+    false
+}
+
+/// `cells[row][column]` is at least `dimension`; rows are parts of the first geometry.
+@inline
+priv fn mark(mut work: Work, row: u64, column: u64, dimension: i32) {
+    let at = 3 * row + column
+    if work.cells[at] >= dimension { return }
+    work.cells[at] = dimension
+    if dimension >= work.goal.any[at] { work.done = true; return }
+    for i in 0u64..9 { if work.cells[i] < work.goal.all[i] { return } }
+    work.done = true
+}
+
+/// The same, but with the parts of geometry `owner` first.
+@inline
+priv fn mark_of(mut work: Work, owner: u64, part: u64, other_part: u64, dimension: i32) {
+    if owner == 0 { mark(mut work, part, other_part, dimension) } else { mark(mut work, other_part, part, dimension) }
+}
+
+priv fn marks_for(layer: Area) -> Vec<u8> {
+    let (first, end) = layer.ring_range()
+    Vec.filled<u8>(end - first, 0)
+}
+
+/// The points where an odd number of lines ends, in order.
+pub fn line_ends(lines: Area) -> Vec<Point> {
+    let ends: Vec<Point> = []
+    for line in 1..lines.rings.len() {
+        let first = lines.points[lines.rings[line - 1]]
+        let last = lines.points[lines.rings[line] - 1]
+        if first == last { continue }
+        ends.push(first)
+        ends.push(last)
+    }
+    if ends.len() == 0 { return ends }
+    ends.sort_by({ (a: Point, b: Point) -> Ordering => compare_points(a, b) })
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < ends.len() {
+        let end = i + 1
+        while end < ends.len() && ends[end] == ends[i] { end += 1 }
+        if (end - i) % 2 == 1 {
+            ends[kept] = ends[i]
+            kept += 1
+        }
+        i = end
+    }
+    ends.truncate(kept)
+    ends
+}
+
+priv fn is_among(ends: [Point], p: Point) -> bool {
+    let low: u64 = 0
+    let high = ends.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if ends[middle] == p { return true }
+        if compare_points(ends[middle], p) == .Less { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+/// One look before the long search: often the first point of one geometry is inside the other.
+priv fn look_first(a: Shape, b: Shape, owner: u64, mut work: Work) {
+    if b.areas.is_empty() { return }
+    let is_area = !a.areas.is_empty()
+    if !is_area && a.lines.is_empty() { return }
+    let first = if is_area { a.areas.points[a.areas.rings[a.areas.polygons[0]]] } else { a.lines.points[a.lines.rings[0]] }
+    if locate(b.areas, first) != .Inside { return }
+    if is_area {
+        mark_of(mut work, owner, BOUNDARY, INTERIOR, 1)
+        mark_of(mut work, owner, INTERIOR, INTERIOR, 2)
+        mark_of(mut work, owner, EXTERIOR, INTERIOR, 2)
+    } else {
+        mark_of(mut work, owner, INTERIOR, INTERIOR, 1)
+    }
+}
+
+@inline
+priv fn layer_of(shape: Shape, kind: u64) -> Area { if kind == AREA_KIND { shape.areas } else { shape.lines } }
+
+/// Compare all edges of one kind of `a` with all of one kind of `b`.
+priv fn compare_edges(a: Shape, b: Shape, a_kind: u64, b_kind: u64, common: Box, mut work: Work) {
+    let a_layer = layer_of(a, a_kind)
+    let b_layer = layer_of(b, b_kind)
+    if a_layer.is_empty() || b_layer.is_empty() { return }
+    let cursor = a_layer.cursor(common)
+    while a_layer.next(mut cursor) is .Some(run) {
+        let near = box_common(common, run.bounds)
+        let others = b_layer.cursor(near)
+        while b_layer.next(mut others) is .Some(other) {
+            let both = box_common(near, other.bounds)
+            let edges = a_layer.edges_near(run, both)
+            if edges == 0 { continue }
+            let other_edges = b_layer.edges_near(other, both)
+            while edges != 0 && other_edges != 0 {
+                let i = run.start + edges.trailing_zeros()
+                edges = edges & (edges - 1)
+                compare_edge(a, b, a_layer, b_layer, a_kind, b_kind, run, i, other, other_edges, mut work)
+                if work.done { return }
+            }
+        }
+    }
+}
+
+/// Compare edge `i` with those edges of `other` that have a bit in `other_edges`.
+@inline
+priv fn compare_edge(
+    a: Shape, b: Shape, a_layer: Area, b_layer: Area, a_kind: u64, b_kind: u64
+    run: Run, i: u64, other: Run, other_edges: u64, mut work: Work
+) {
+    let p = a_layer.points[i]
+    let q = a_layer.points[i + 1]
+    if p == q { return }
+    let bounds = box_of_segment(p, q)
+    let rest = other_edges
+    while rest != 0 {
+        let j = other.start + rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        let c = b_layer.points[j]
+        let d = b_layer.points[j + 1]
+        if c == d || !boxes_meet(bounds, box_of_segment(c, d)) { continue }
+        match segment_contact(p, q, c, d) {
+            .Apart => { continue }
+            .Cross => { mark_crossing(a_kind, b_kind, p, q, c, d, mut work) }
+            .Touch => {
+                // Each edge answers for its start, and the last one of an open line for its end too.
+                let q_is_mine = is_open_end(a_layer, run.ring, q)
+                let d_is_mine = is_open_end(b_layer, other.ring, d)
+                if (p != d || d_is_mine) && on_segment(p, c, d) { mark_around(a, b, p, mut work) }
+                if q_is_mine && (q != d || d_is_mine) && on_segment(q, c, d) { mark_around(a, b, q, mut work) }
+                if c != p && c != q && on_segment(c, p, q) { mark_around(a, b, c, mut work) }
+                if d_is_mine && d != p && d != q && on_segment(d, p, q) { mark_around(a, b, d, mut work) }
+                if b_kind == LINE_KIND { note(mut work, 0, a_kind, a_layer, run.ring, MET_LINE) }
+                if a_kind == LINE_KIND { note(mut work, 1, b_kind, b_layer, other.ring, MET_LINE) }
+            }
+        }
+        if b_kind == AREA_KIND { note(mut work, 0, a_kind, a_layer, run.ring, MET_AREA) }
+        if a_kind == AREA_KIND { note(mut work, 1, b_kind, b_layer, other.ring, MET_AREA) }
+        if work.done { return }
+    }
+}
+
+@inline
+priv fn note(mut work: Work, owner: u64, kind: u64, layer: Area, ring: u64, met: u8) {
+    let at = ring - layer.polygons[0]
+    if kind == AREA_KIND {
+        work.rings_met[owner][at] = work.rings_met[owner][at] | met
+    } else {
+        work.lines_met[owner][at] = work.lines_met[owner][at] | met
+    }
+}
+
+/// Whether `p` is the last point of a ring or line that is not closed.
+@inline
+priv fn is_open_end(layer: Area, ring: u64, p: Point) -> bool {
+    let last = layer.points[layer.rings[ring + 1] - 1]
+    p == last && last != layer.points[layer.rings[ring]]
+}
+
+/// Whether edges pq and cd cross just where an odd number of lines ends.
+priv fn crosses_at_end(ends: [Point], p: Point, q: Point, c: Point, d: Point) -> bool {
+    if ends.len() == 0 { return false }
+    // The ends in this stretch of x are on neither edge if they are not where both may be.
+    let low = greater(lesser(p.x, q.x), lesser(c.x, d.x))
+    let high = lesser(greater(p.x, q.x), greater(c.x, d.x))
+    if ends.len() > 8 {
+        let share = ((c.x - p.x) * (d.y - c.y) - (c.y - p.y) * (d.x - c.x)) / ((q.x - p.x) * (d.y - c.y) - (q.y - p.y) * (d.x - c.x))
+        let middle = p.x + share * (q.x - p.x)
+        let slack = 1e-9 * (middle.abs() + (q.x - p.x).abs() + (d.x - c.x).abs())
+        // Not so if the numbers got out of hand. Then all are looked at.
+        if middle - slack >= low - slack && middle + slack <= high + slack {
+            low = greater(low, middle - slack)
+            high = lesser(high, middle + slack)
+        }
+    }
+    let at = first_from(ends, low)
+    while at < ends.len() && ends[at].x <= high {
+        if on_segment(ends[at], p, q) && on_segment(ends[at], c, d) { return true }
+        at += 1
+    }
+    false
+}
+
+/// The first of some points, which are in order, whose x is not less.
+priv fn first_from(points: [Point], x: f64) -> u64 {
+    let low: u64 = 0
+    let high = points.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if points[middle].x < x { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Edges pq and cd cross between their ends.
+priv fn mark_crossing(a_kind: u64, b_kind: u64, p: Point, q: Point, c: Point, d: Point, mut work: Work) {
+    if a_kind == AREA_KIND && b_kind == AREA_KIND {
+        for row in 0u64..3 {
+            for column in 0u64..3 {
+                let borders = (if row == BOUNDARY { 1 } else { 0 }) + (if column == BOUNDARY { 1 } else { 0 })
+                mark(mut work, row, column, 2 - borders)
+            }
+        }
+        return
+    }
+    if a_kind == LINE_KIND && b_kind == LINE_KIND {
+        // At an end the point is marked by the edge that ends there.
+        if work.cells[0] >= 0 || crosses_at_end(work.ends[0], p, q, c, d) || crosses_at_end(work.ends[1], p, q, c, d) { return }
+        mark(mut work, INTERIOR, INTERIOR, 0)
+        return
+    }
+    let line = if a_kind == LINE_KIND { 0u64 } else { 1u64 }
+    if !crosses_at_end(work.ends[line], p, q, c, d) { mark_of(mut work, line, INTERIOR, BOUNDARY, 0) }
+    mark_of(mut work, line, INTERIOR, INTERIOR, 1)
+    mark_of(mut work, line, INTERIOR, EXTERIOR, 1)
+    mark_of(mut work, line, EXTERIOR, INTERIOR, 2)
+    mark_of(mut work, line, EXTERIOR, BOUNDARY, 1)
+}
+
+/// Mark all that is seen from `p`, a point of both geometries: the point itself, each edge that leaves it, and
+/// what is between those.
+priv fn mark_around(a: Shape, b: Shape, p: Point, mut work: Work) {
+    let rays: Vec<Ray> = []
+    std.mem.swap(mut rays, mut work.rays)
+    rays.truncate(0)
+    let inside = [false, false]
+    let on_boundary = [false, false]
+    let on_line = [false, false]
+    for owner in 0u64..2 {
+        let shape = if owner == 0 { a } else { b }
+        add_rays(shape.areas, p, owner, AREA_KIND, mut rays)
+        on_boundary[owner] = rays.len() > 0 && rays[rays.len() - 1].owner == owner
+        let before = rays.len()
+        add_rays(shape.lines, p, owner, LINE_KIND, mut rays)
+        on_line[owner] = rays.len() > before
+        if !on_boundary[owner] && !shape.areas.is_empty() { inside[owner] = locate(shape.areas, p) == .Inside }
+    }
+    sort_rays(p, mut rays)
+    // Just before the first boundary, turning left, is its right side.
+    for owner in 0u64..2 {
+        for ray in rays {
+            if ray.owner == owner && ray.kind == AREA_KIND { inside[owner] = !ray.interior_left; break }
+        }
+    }
+    let part = [EXTERIOR, EXTERIOR]
+    for owner in 0u64..2 {
+        part[owner] = if on_boundary[owner] {
+            BOUNDARY
+        } else if inside[owner] {
+            INTERIOR
+        } else if on_line[owner] {
+            if is_among(work.ends[owner], p) { BOUNDARY } else { INTERIOR }
+        } else if has_dot(if owner == 0 { a } else { b }, p) {
+            INTERIOR
+        } else {
+            EXTERIOR
+        }
+    }
+    mark(mut work, part[0], part[1], 0)
+    let i: u64 = 0
+    while i < rays.len() {
+        let end = i + 1
+        while end < rays.len() && same_direction(p, rays[i].target, rays[end].target) { end += 1 }
+        let along = [if inside[0] { INTERIOR } else { EXTERIOR }, if inside[1] { INTERIOR } else { EXTERIOR }]
+        for ray in rays[i..end] {
+            if ray.kind == LINE_KIND && along[ray.owner] == EXTERIOR { along[ray.owner] = INTERIOR }
+        }
+        for ray in rays[i..end] {
+            if ray.kind == AREA_KIND {
+                along[ray.owner] = BOUNDARY
+                inside[ray.owner] = ray.interior_left
+            }
+        }
+        mark(mut work, along[0], along[1], 1)
+        mark(mut work, if inside[0] { INTERIOR } else { EXTERIOR }, if inside[1] { INTERIOR } else { EXTERIOR }, 2)
+        i = end
+    }
+    std.mem.swap(mut rays, mut work.rays)
+}
+
+/// Add each edge of a layer that leaves `p`, or passes it, which counts as two.
+priv fn add_rays(layer: Area, p: Point, owner: u64, kind: u64, mut rays: Vec<Ray>) {
+    let here = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    if layer.is_empty() || !boxes_meet(layer.bounds, here) { return }
+    let cursor = layer.cursor(here)
+    while layer.next(mut cursor) is .Some(run) {
+        let edges = layer.edges_near(run, here)
+        while edges != 0 {
+            let i = run.start + edges.trailing_zeros()
+            edges = edges & (edges - 1)
+            let c = layer.points[i]
+            let d = layer.points[i + 1]
+            if c == d || !on_segment(p, c, d) { continue }
+            let left = kind == AREA_KIND && layer.interior_is_left(run)
+            if d != p { rays.push(Ray { target: d, owner: owner, kind: kind, interior_left: left }) }
+            if c != p { rays.push(Ray { target: c, owner: owner, kind: kind, interior_left: !left }) }
+        }
+    }
+}
+
+/// Sort rays counterclockwise around `p`, from the direction of the x axis on. There are few.
+priv fn sort_rays(p: Point, mut rays: Vec<Ray>) {
+    if rays.len() > 16 {
+        rays.sort_by({ (a: Ray, b: Ray) -> Ordering => if ray_before(p, a.target, b.target) { .Less } else if ray_before(p, b.target, a.target) { .Greater } else { .Equal } })
+        return
+    }
+    for i in 1..rays.len() {
+        let ray = rays[i]
+        let at = i
+        while at > 0 && ray_before(p, ray.target, rays[at - 1].target) {
+            rays[at] = rays[at - 1]
+            at -= 1
+        }
+        rays[at] = ray
+    }
+}
+
+/// Whether the direction from `p` to `a` comes before that to `b`, counterclockwise from the x axis.
+@inline
+pub fn ray_before(p: Point, a: Point, b: Point) -> bool {
+    let a_low = a.y < p.y || (a.y == p.y && a.x < p.x)
+    let b_low = b.y < p.y || (b.y == p.y && b.x < p.x)
+    if a_low != b_low { return b_low }
+    orientation(p, a, b) > 0
+}
+
+/// Mark what the comparison of edges leaves open: lines and rings of `a` that meet no boundary of `b`, the ends
+/// of lines, and points.
+priv fn place_rest(a: Shape, b: Shape, owner: u64, mut work: Work) {
+    let (ring_first, ring_end) = a.areas.ring_range()
+    for ring in ring_first..ring_end {
+        let met = work.rings_met[owner][ring - ring_first]
+        if met & MET_AREA != 0 { continue }
+        if !b.areas.is_empty() && locate(b.areas, a.areas.points[a.areas.rings[ring]]) == .Inside {
+            mark_of(mut work, owner, BOUNDARY, INTERIOR, 1)
+            mark_of(mut work, owner, INTERIOR, INTERIOR, 2)
+            mark_of(mut work, owner, EXTERIOR, INTERIOR, 2)
+        } else {
+            if met & MET_LINE == 0 { mark_of(mut work, owner, BOUNDARY, EXTERIOR, 1) }
+            mark_of(mut work, owner, INTERIOR, EXTERIOR, 2)
+        }
+        if work.done { return }
+    }
+    let (line_first, line_end) = a.lines.ring_range()
+    for line in line_first..line_end {
+        let met = work.lines_met[owner][line - line_first]
+        if met & MET_AREA != 0 { continue }
+        if !b.areas.is_empty() && locate(b.areas, a.lines.points[a.lines.rings[line]]) == .Inside {
+            mark_of(mut work, owner, INTERIOR, INTERIOR, 1)
+        } else if met & MET_LINE == 0 {
+            mark_of(mut work, owner, INTERIOR, EXTERIOR, 1)
+        }
+        if work.done { return }
+    }
+    for i in 0..work.ends[owner].len() {
+        let p = work.ends[owner][i]
+        if !a.areas.is_empty() && locate(a.areas, p) != .Outside { continue }
+        mark_of(mut work, owner, BOUNDARY, part_at(b, p), 0)
+        if work.done { return }
+    }
+    let alone = a.areas.is_empty() && a.lines.is_empty()
+    for p in a.dots {
+        let part = if alone { INTERIOR } else { part_at(a, p) }
+        mark_of(mut work, owner, part, part_at(b, p), 0)
+        if work.done { return }
+    }
+}
