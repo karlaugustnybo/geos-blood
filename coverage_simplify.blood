@@ -1,0 +1,127 @@
+// Polygons that share sides with fewer corners, so that they still share them. See NOTICE.
+namespace geometry
+
+/// Sides of rings between two nodes where the polygons next to them change, or a whole ring.
+@derive(Copy)
+priv struct Seam {
+    line: u32
+    is_backward: bool
+}
+
+/// Take away corners whose triangle is no larger than the square of `tolerance`. Every ring stays, with at most as many
+/// points: they are written to `kept`, and `ends` tells where those of every ring end.
+pub fn simplify_coverage(points: [Point], rings: [u64], tolerance: f64, keeps_border: bool, mut kept: [Point], mut ends: [u64]) {
+    let shared = SharedSides.new(points, rings)
+    let is_node = coverage_nodes(shared)
+    let corners: Vec<Point> = Vec.with_capacity<Point>(shared.corners.len() + shared.corners.len() / 4)
+    let lines: Vec<CornerLine> = []
+    let is_border: Vec<bool> = []
+    // By side, the line it is in.
+    let line_of = Vec.filled<u32>(shared.sides.len(), NO_LINE_YET)
+    let seams: Vec<Seam> = []
+    let seam_ends: Vec<u64> = [0]
+    for ring in 1..shared.rings.len() {
+        let start = shared.rings[ring - 1]
+        let count = shared.rings[ring] - start
+        let first = 0u64
+        while first < count && !is_node[shared.corners[start + first].to_u64()] { first += 1 }
+        let is_whole = first == count
+        if is_whole { first = 0 }
+        let step = 0u64
+        // Rings that are no more than a line stay as they are, without seams.
+        while count >= 3 && step < count {
+            let from = step
+            step += 1
+            while step < count && (is_whole || !is_node[shared.corners[start + (first + step) % count].to_u64()]) { step += 1 }
+            let side = shared.side_at[start + (first + from) % count].to_u64()
+            let is_backward = shared.sides[side].from != shared.corners[start + (first + from) % count]
+            if line_of[side] != NO_LINE_YET {
+                let line = lines[line_of[side].to_u64()]
+                if line.end - line.start == step - from + (if is_whole { 0u64 } else { 1u64 }) {
+                    seams.push(Seam { line: line_of[side], is_backward: is_backward })
+                    continue
+                }
+            }
+            let written = corners.len()
+            for i in from..step {
+                corners.push(shared.nodes[shared.corners[start + (first + i) % count].to_u64()])
+                line_of[shared.side_at[start + (first + i) % count].to_u64()] = lines.len().to_u32()
+            }
+            if !is_whole { corners.push(shared.nodes[shared.corners[start + (first + step) % count].to_u64()]) }
+            seams.push(Seam { line: lines.len().to_u32(), is_backward: false })
+            lines.push(CornerLine { start: written, end: corners.len(), is_ring: is_whole })
+            is_border.push(shared.sides[side].uses == 1)
+        }
+        seam_ends.push(seams.len())
+    }
+    let line_count = lines.len()
+    let spans = [line for line in lines]
+    let notches = Notches.new(corners, lines, true)
+    for line in 0..line_count {
+        if keeps_border && is_border[line] { continue }
+        notches.fill(line, 0, std.f64.INFINITY, tolerance * tolerance, 0, line_count)
+    }
+    let at = 0u64
+    for ring in 1..rings.len() {
+        let written = at
+        if seam_ends[ring - 1] == seam_ends[ring] {
+            for i in rings[ring - 1]..rings[ring] {
+                kept[at] = points[i]
+                at += 1
+            }
+            ends[ring - 1] = at
+            continue
+        }
+        for number in seam_ends[ring - 1]..seam_ends[ring] {
+            let seam = seams[number]
+            let span = spans[seam.line.to_u64()]
+            // The end of a line is the start of the next one.
+            let count = span.end - span.start - (if span.is_ring { 0u64 } else { 1u64 })
+            for i in 0..count {
+                let corner = if seam.is_backward { span.end - 1 - i } else { span.start + i }
+                if notches.next[corner] == TAKEN { continue }
+                kept[at] = notches.points[corner]
+                at += 1
+            }
+        }
+        kept[at] = kept[written]
+        at += 1
+        ends[ring - 1] = at
+    }
+}
+
+priv const NO_LINE_YET: u32 = 4_294_967_295
+
+/// Where more than two rings meet, or the border of all polygons meets a side that two of them share or itself.
+priv fn coverage_nodes(shared: SharedSides) -> Vec<bool> {
+    let count = shared.nodes.len()
+    let rings_at = Vec.filled<u32>(count, 0)
+    let last_ring = Vec.filled<u32>(count, 0)
+    let borders_at = Vec.filled<u32>(count, 0)
+    for side in shared.sides {
+        if side.uses % 2 == 0 { continue }
+        borders_at[side.from.to_u64()] += 1
+        borders_at[side.to.to_u64()] += 1
+    }
+    for ring in 1..shared.rings.len() {
+        for corner in shared.corners[shared.rings[ring - 1]..shared.rings[ring]] {
+            let node = corner.to_u64()
+            if last_ring[node] == ring.to_u32() { continue }
+            last_ring[node] = ring.to_u32()
+            rings_at[node] += 1
+        }
+    }
+    let is_node = [rings_at[i] > 2 || borders_at[i] > 2 for i in 0..count]
+    for ring in 1..shared.rings.len() {
+        let start = shared.rings[ring - 1]
+        let end = shared.rings[ring]
+        if start == end { continue }
+        let was_border = shared.sides[shared.side_at[end - 1].to_u64()].uses % 2 == 1
+        for i in start..end {
+            let is_border = shared.sides[shared.side_at[i].to_u64()].uses % 2 == 1
+            if is_border != was_border { is_node[shared.corners[i].to_u64()] = true }
+            was_border = is_border
+        }
+    }
+    is_node
+}

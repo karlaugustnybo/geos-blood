@@ -787,3 +787,11 @@ pub fn simplified_hulls(points: [geometry.Point], rings: [u64], polygons: [u64],
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
     1
 }
+
+/// Polygons that share sides, with fewer corners. Every ring has at most as many points as before, and `ends` tells
+/// where each of them ends. Answers 0 for a trap.
+@export("geos_coverage_simplify")
+pub fn simplify_coverage(points: [geometry.Point], rings: [u64], tolerance: f64, keeps_border: u64, mut kept: [geometry.Point], mut ends: [u64]) -> u64 {
+    geometry.simplify_coverage(points, rings, tolerance, keeps_border != 0, mut kept, mut ends)
+    1
+}

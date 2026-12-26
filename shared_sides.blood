@@ -1,0 +1,73 @@
+// The sides of polygons, and which of them two polygons share.
+namespace geometry
+
+/// A side between two nodes, as it was first come across.
+@derive(Copy)
+pub struct Side {
+    pub from: u32
+    pub to: u32
+    /// How often it is there.
+    pub uses: u32
+}
+
+/// Rings as numbers of nodes and sides. Points that are the same as the one before are left out.
+pub struct SharedSides {
+    pub nodes: Vec<Point>
+    /// The node at each corner, not again at the end of a ring, and where each ring starts.
+    pub corners: Vec<u32>
+    pub rings: Vec<u64>
+    pub sides: Vec<Side>
+    /// The side after each corner.
+    pub side_at: Vec<u32>
+}
+
+pub fn SharedSides.new(points: [Point], rings: [u64]) -> SharedSides {
+    assert points.len() < 4_294_967_295
+    let shared = SharedSides {
+        nodes: Vec.with_capacity<Point>(points.len()), corners: Vec.with_capacity<u32>(points.len()), rings: [0]
+        sides: Vec.with_capacity<Side>(points.len()), side_at: Vec.with_capacity<u32>(points.len())
+    }
+    let numbers = NodeNumbers.new(points.len())
+    let size: u64 = 16
+    while size < 2 * points.len() { size *= 2 }
+    let slots = Vec.filled<u32>(size, NO_SIDE_YET)
+    for ring in 1..rings.len() {
+        let start = shared.corners.len()
+        for i in rings[ring - 1]..rings[ring] {
+            let node = numbers.number(mut shared.nodes, points[i]).to_u32()
+            if shared.corners.len() == start || shared.corners[shared.corners.len() - 1] != node { shared.corners.push(node) }
+        }
+        let end = shared.corners.len()
+        if end > start + 1 && shared.corners[end - 1] == shared.corners[start] {
+            end -= 1
+            shared.corners.truncate(end)
+        }
+        for i in start..end {
+            let next = if i + 1 == end { start } else { i + 1 }
+            shared.side_at.push(find_side(mut shared.sides, mut slots, shared.corners[i], shared.corners[next]))
+        }
+        shared.rings.push(end)
+    }
+    shared
+}
+
+priv const NO_SIDE_YET: u32 = 4_294_967_295
+
+priv fn find_side(mut sides: Vec<Side>, mut slots: [u32], from: u32, to: u32) -> u32 {
+    let mask = slots.len() - 1
+    let low = std.num.min(from, to).to_u64()
+    let high = std.num.max(from, to).to_u64()
+    let slot = ((low << 32 | high).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) & mask
+    while slots[slot] != NO_SIDE_YET {
+        let found = slots[slot]
+        let side = sides[found.to_u64()]
+        if (side.from == from && side.to == to) || (side.from == to && side.to == from) {
+            sides[found.to_u64()].uses += 1
+            return found
+        }
+        slot = (slot + 1) & mask
+    }
+    slots[slot] = sides.len().to_u32()
+    sides.push(Side { from: from, to: to, uses: 1 })
+    slots[slot]
+}
