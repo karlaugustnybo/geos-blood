@@ -777,3 +777,13 @@ pub fn triangles_between_polygons(
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
     1
 }
+
+/// Hulls of polygons with fewer corners. `mode` is 1 when `value` is a share of the corners, or else of the area.
+@export("geos_simplify_hulls")
+pub fn simplified_hulls(points: [geometry.Point], rings: [u64], polygons: [u64], mode: u64, value: f64, is_outer: u64, to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    let limit = if mode == 1 { geometry.CornerLimit.Count(value) } else { geometry.CornerLimit.Area(value) }
+    geometry.simplify_hulls(points, rings, polygons, limit, is_outer != 0, mut parts.areas)
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}

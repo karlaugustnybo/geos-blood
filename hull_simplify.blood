@@ -1,0 +1,218 @@
+// Polygons with fewer corners that cover the original, or are covered by it. See NOTICE.
+namespace geometry
+
+/// When to stop taking corners away.
+@derive(Copy)
+pub enum CornerLimit {
+    /// This share of the corners may stay.
+    Count(f64)
+    /// This share of the area may be added or lost.
+    Area(f64)
+}
+
+/// A corner that turns inwards, with those next to it when it was looked at. The smallest first.
+@derive(Copy)
+priv struct Notch {
+    area: f64
+    corner: u32
+    last: u32
+    next: u32
+}
+
+@inline
+priv fn Notch.is_before(notch: Notch, other: Notch) -> bool {
+    notch.area < other.area || (notch.area == other.area && notch.corner <= other.corner)
+}
+
+priv const RUN_OF_CORNERS: u64 = 8
+/// Marks a corner that was taken away.
+priv const TAKEN: u32 = 4_294_967_295
+
+/// Corners of rings as they are taken away.
+priv struct Notches {
+    points: Vec<Point>
+    /// The corners before and after, in the ring.
+    last: Vec<u32>
+    next: Vec<u32>
+    /// By run of corners, the ring they are of.
+    ring_of: Vec<u64>
+    /// Where the corners of every run start, and the end.
+    runs: Vec<u64>
+    boxes: Vec<Box>
+    items: Vec<u64>
+    /// A heap.
+    waiting: Vec<Notch>
+}
+
+/// Hulls of polygons that keep their inner parts apart. Outer ones cover the polygons, and others are covered by them.
+pub fn simplify_hulls(points: [Point], rings: [u64], polygons: [u64], limit: CornerLimit, is_outer: bool, mut areas: Clipped) {
+    let notches = Notches.new(points, rings, polygons, is_outer)
+    for polygon in 1..polygons.len() {
+        let first = polygons[polygon - 1]
+        let end = polygons[polygon]
+        // Outer hulls of several polygons can meet each other, and a shell that shrinks can meet its holes.
+        let is_alone = if is_outer { polygons.len() == 2 } else { end - first == 1 }
+        let total = 0.0
+        for ring in first..end { total += area_around(points, rings[ring], rings[ring + 1]) }
+        for ring in first..end {
+            let start = rings[ring]
+            let count = rings[ring + 1] - start - 1
+            let area = area_around(points, start, rings[ring + 1])
+            let count_min = match limit {
+                .Count(share) => (share * count.to_f64()).ceil().to_u64()
+                .Area(_) => 0u64
+            }
+            let area_max = match limit {
+                .Count(_) => std.f64.INFINITY
+                .Area(share) => area / total * share * area
+            }
+            let around_first = if is_alone { ring } else if is_outer { 0 } else { first }
+            let around_end = if is_alone { ring + 1 } else if is_outer { rings.len() - 1 } else { end }
+            notches.fill(start, count, count_min, area_max, around_first, around_end)
+            let written = areas.points.len()
+            for i in start..start + count { if notches.next[i] != TAKEN { areas.points.push(notches.points[i]) } }
+            areas.points.push(areas.points[written])
+            areas.rings.push(areas.points.len())
+        }
+        areas.polygons.push(areas.rings.len() - 1)
+    }
+}
+
+priv fn area_around(points: [Point], start: u64, end: u64) -> f64 {
+    let total = 0.0
+    let origin = points[start]
+    for i in start + 1..end {
+        total += (points[i - 1].x - origin.x) * (points[i].y - origin.y) - (points[i].x - origin.x) * (points[i - 1].y - origin.y)
+    }
+    total.abs() / 2.0
+}
+
+/// With the rings turned so that what may be filled is on their left.
+priv fn Notches.new(points: [Point], rings: [u64], polygons: [u64], is_outer: bool) -> Notches {
+    let count = points.len()
+    let notches = Notches {
+        points: [p for p in points], last: Vec.filled<u32>(count, TAKEN), next: Vec.filled<u32>(count, TAKEN), ring_of: [], runs: []
+        boxes: [], items: [], waiting: []
+    }
+    let leaves: Vec<Box> = []
+    for polygon in 1..polygons.len() {
+        for ring in polygons[polygon - 1]..polygons[polygon] {
+            let start = rings[ring]
+            let end = rings[ring + 1]
+            let grows = is_outer == (ring == polygons[polygon - 1])
+            let turn = 0.0
+            let origin = points[start]
+            for i in start + 1..end {
+                turn += (points[i - 1].x - origin.x) * (points[i].y - origin.y) - (points[i].x - origin.x) * (points[i - 1].y - origin.y)
+            }
+            if grows == (turn > 0.0) {
+                for i in start..end { notches.points[i] = points[start + end - 1 - i] }
+            }
+            let corners = end - start - 1
+            for i in 0..corners {
+                notches.last[start + i] = (start + (if i == 0 { corners - 1 } else { i - 1 })).to_u32()
+                notches.next[start + i] = (start + (if i + 1 == corners { 0 } else { i + 1 })).to_u32()
+            }
+            let at = start
+            while at < end - 1 {
+                let last = std.num.min(at + RUN_OF_CORNERS, end - 1) - 1
+                notches.runs.push(at)
+                notches.ring_of.push(ring)
+                leaves.push(box_of_points(notches.points, at, last))
+                at = last + 1
+            }
+        }
+    }
+    notches.runs.push(count)
+    notches.boxes = Vec.filled<Box>(box_tree_size(leaves.len()), BOX_EMPTY)
+    notches.items = Vec.filled<u64>(leaves.len(), 0)
+    let values = [i for i in 0..leaves.len()]
+    box_tree_build(leaves, values, mut notches.boxes, mut notches.items)
+    notches
+}
+
+/// Take corners that turn inwards from a ring, the smallest first, while no corner of these rings is in the way.
+priv fn Notches.fill(mut notches: Notches, start: u64, count: u64, count_min: u64, area_max: f64, first: u64, end: u64) {
+    notches.waiting.clear()
+    for i in start..start + count { notches.look_at(i.to_u32()) }
+    let left = count
+    let filled = 0.0
+    while notches.waiting.len() > 0 && left > 3 {
+        let notch = notches.take_least()
+        let corner = notch.corner.to_u64()
+        if notches.next[corner] != notch.next || notches.last[corner] != notch.last { continue }
+        if left < count_min || filled + notch.area > area_max { return }
+        if notches.is_blocked(notch, first, end) { continue }
+        notches.next[notch.last.to_u64()] = notch.next
+        notches.last[notch.next.to_u64()] = notch.last
+        notches.next[corner] = TAKEN
+        notches.last[corner] = TAKEN
+        left -= 1
+        filled += notch.area
+        notches.look_at(notch.last)
+        notches.look_at(notch.next)
+    }
+}
+
+/// Have a corner wait to be filled, unless it turns outwards.
+priv fn Notches.look_at(mut notches: Notches, corner: u32) {
+    let last = notches.last[corner.to_u64()]
+    let next = notches.next[corner.to_u64()]
+    let a = notches.points[last.to_u64()]
+    let b = notches.points[corner.to_u64()]
+    let c = notches.points[next.to_u64()]
+    if orientation(a, b, c) < 0 { return }
+    let area = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0
+    let at = notches.waiting.len()
+    notches.waiting.push(Notch { area: area, corner: corner, last: last, next: next })
+    while at > 0 {
+        let above = (at - 1) / 2
+        if notches.waiting[above].is_before(notches.waiting[at]) { break }
+        notches.waiting.swap(above, at)
+        at = above
+    }
+}
+
+priv fn Notches.take_least(mut notches: Notches) -> Notch {
+    let least = notches.waiting[0]
+    let count = notches.waiting.len() - 1
+    notches.waiting[0] = notches.waiting[count]
+    notches.waiting.truncate(count)
+    let at = 0u64
+    while 2 * at + 1 < count {
+        let below = 2 * at + 1
+        if below + 1 < count && notches.waiting[below + 1].is_before(notches.waiting[below]) { below += 1 }
+        if notches.waiting[at].is_before(notches.waiting[below]) { break }
+        notches.waiting.swap(at, below)
+        at = below
+    }
+    least
+}
+
+/// Whether another corner is in the triangle that would be filled.
+priv fn Notches.is_blocked(notches: Notches, notch: Notch, first: u64, end: u64) -> bool {
+    let a = notches.points[notch.last.to_u64()]
+    let b = notches.points[notch.corner.to_u64()]
+    let c = notches.points[notch.next.to_u64()]
+    let box = box_union(box_of_segment(a, b), box_of_segment(b, c))
+    let tree = BoxTree.view_of(notches.boxes, notches.items)
+    let cursor = tree.cursor(box)
+    while true {
+        let found = tree.next(mut cursor)
+        if found == notches.items.len() { return false }
+        let run = notches.items[found]
+        if notches.ring_of[run] < first || notches.ring_of[run] >= end { continue }
+        for i in notches.runs[run]..notches.runs[run + 1] {
+            if notches.next[i] == TAKEN { continue }
+            let i_short = i.to_u32()
+            if i_short == notch.corner || i_short == notch.last || i_short == notch.next { continue }
+            let p = notches.points[i]
+            if p.x < box.min_x || p.x > box.max_x || p.y < box.min_y || p.y > box.max_y { continue }
+            let first = orientation(a, b, p)
+            let second = orientation(b, c, p)
+            let third = orientation(c, a, p)
+            if (first >= 0 && second >= 0 && third >= 0) || (first <= 0 && second <= 0 && third <= 0) { return true }
+        }
+    }
+    false
+}
