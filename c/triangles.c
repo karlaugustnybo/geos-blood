@@ -24,7 +24,7 @@ API Geom *GEOSDelaunayTriangulation_r(H h, const Geom *g, double tolerance, int 
     double *points = points_of(h, g, &count);
     if (!points) return NULL;
     Answer answer = { 0 };
-    uint64_t done = geos_triangulate(points, count, tolerance, only_edges != 0, TO(&answer));
+    uint64_t done = unless_stopped(h, geos_triangulate(points, count, tolerance, only_edges != 0, TO(&answer)));
     free(points);
     if (!done) { trapped(h); bag_drop(&answer.areas); bag_drop(&answer.lines); return NULL; }
     Bag *bag = only_edges ? &answer.lines : &answer.areas;
@@ -48,7 +48,7 @@ API Geom *GEOSVoronoiDiagram_r(H h, const Geom *g, const Geom *within, double to
     }
     bool only_edges = flags & 1;
     Answer answer = { 0 };
-    uint64_t done = geos_voronoi(points, count, tolerance, only_edges ? 1 : flags & 2, &box, 1, TO(&answer));
+    uint64_t done = unless_stopped(h, geos_voronoi(points, count, tolerance, only_edges ? 1 : flags & 2, &box, 1, TO(&answer)));
     Geom *result = NULL;
     if (done > 1) {
         const double *p = points + 2 * ((done - 2) / 2);

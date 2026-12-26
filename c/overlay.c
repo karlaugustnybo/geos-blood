@@ -150,7 +150,7 @@ Geom *overlay(H h, const Geom *a, const Geom *b, int operation, double grid) {
     size_t dots = s->dots.point_count + t->dots.point_count;
     Geom *rounded = NULL;
     if (operation == INTERSECTION ? has_more : has_more_than_dots(s) || has_more_than_dots(t)) {
-        uint64_t done = geos_overlay(LAYER(s->lines), LAYER(s->areas), LAYER(t->lines), LAYER(t->areas), operation, grid, b && grid > 0, TO(&answer));
+        uint64_t done = unless_stopped(h, geos_overlay(LAYER(s->lines), LAYER(s->areas), LAYER(t->lines), LAYER(t->areas), operation, grid, b && grid > 0, TO(&answer)));
         if (done != 1) return refuse(h, &answer, done);
         if (grid > 0 && dots && (operation == UNION || operation == EITHER)) {
             bag_pour(&answer.areas, &answer.lines);

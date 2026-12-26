@@ -139,7 +139,7 @@ API int GEOSCoverageIsValid_r(H h, const Geom *g, double gap, Geom **wrong) {
     uint64_t *line_counts = calloc(cover.element_count + 1, 8);
     if (!line_counts) abort();
     Answer answer = { 0 };
-    uint64_t done = geos_coverage_check(COVER(cover), gap > 0 ? gap : 0, line_counts, cover.element_count, TO(&answer));
+    uint64_t done = unless_stopped(h, geos_coverage_check(COVER(cover), gap > 0 ? gap : 0, line_counts, cover.element_count, TO(&answer)));
     if (!done) trapped(h);
     else if (wrong) {
         Geom **children = room((cover.element_count + 1) * sizeof *children);

@@ -72,7 +72,7 @@ static Geom *polygonize(H h, const Geom *const *geoms, unsigned count, uint32_t 
         offsets[i + 1] = offsets[i] + lines.list[i]->count;
     }
     Answer answer = { 0 };
-    uint64_t done = geos_polygonize(points, lines.points, offsets, lines.count + 1, rule, uses, lines.count, TO(&answer));
+    uint64_t done = unless_stopped(h, geos_polygonize(points, lines.points, offsets, lines.count + 1, rule, uses, lines.count, TO(&answer)));
     Geom *result = NULL;
     if (done && !trapped(h)) {
         bool is_plain = rule == ALL || !answer.areas.count;

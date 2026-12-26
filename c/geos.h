@@ -81,6 +81,8 @@ typedef GEOSContextHandle_t H;
 // object.c
 void fail(H h, const char *format, ...) __attribute__((format(printf, 2, 3)));
 void notice(H h, const char *format, ...) __attribute__((format(printf, 2, 3)));
+/// What an algorithm that may take long answered, or 0 if someone asked to stop meanwhile. `trapped` is then true once.
+uint64_t unless_stopped(H h, uint64_t done);
 /// Whether the last call into Blood stopped on an error, which is then reported.
 bool trapped(H h);
 void *room(size_t size);

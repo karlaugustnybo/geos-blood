@@ -1,5 +1,6 @@
 // Geometry objects: making, keeping and taking them apart. No geometry is computed here.
 #include "geos.h"
+#include <stdatomic.h>
 
 const Box BOX_NONE = { INFINITY, INFINITY, -INFINITY, -INFINITY };
 
@@ -37,7 +38,33 @@ void notice(H h, const char *format, ...) {
 
 void geos_rest(void);
 
+// Interrupts. An algorithm that runs is not stopped: what it was asked for fails when it is done.
+
+static atomic_bool is_interrupted;
+static _Thread_local bool is_thread_interrupted;
+static void (*_Atomic on_check)(void);
+
+API void (*GEOS_interruptRegisterCallback(void (*callback)(void)))(void) { return atomic_exchange(&on_check, callback); }
+API void GEOS_interruptRequest(void) { atomic_store(&is_interrupted, true); }
+API void GEOS_interruptThread(void) { is_thread_interrupted = true; }
+API void GEOS_interruptCancel(void) { atomic_store(&is_interrupted, false); }
+
+static _Thread_local bool was_stopped;
+
+uint64_t unless_stopped(H h, uint64_t done) {
+    void (*callback)(void) = atomic_load_explicit(&on_check, memory_order_relaxed);
+    if (callback) callback();
+    bool stops = h && h->interrupt && h->interrupt(h->interrupt_data);
+    if (is_thread_interrupted) { is_thread_interrupted = false; stops = true; }
+    if (atomic_load_explicit(&is_interrupted, memory_order_relaxed) && atomic_exchange(&is_interrupted, false)) stops = true;
+    if (!stops) return done;
+    if (!trapped(h)) fail(h, "InterruptedException: Interrupted!");
+    was_stopped = true;
+    return 0;
+}
+
 bool trapped(H h) {
+    if (was_stopped) { was_stopped = false; return true; }
     uint32_t code = blood_rt_last_trap_code();
     if (code == 0) return false;
     const char *message = blood_rt_last_trap_msg();

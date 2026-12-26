@@ -52,7 +52,7 @@ static Geom *buffer(H h, const Geom *g, double distance, GEOSBufferParams p) {
     Answer answer = { 0 };
     const Shape *shape = shape_of(g);
     if (shape->finite && shape->dimension >= 0 && isfinite(distance)) {
-        uint64_t done = geos_buffer(SHAPE(shape), distance, (uint64_t)p.quarter, (uint32_t)p.cap, (uint32_t)p.join, p.mitre_limit, p.single_sided != 0, TO(&answer));
+        uint64_t done = unless_stopped(h, geos_buffer(SHAPE(shape), distance, (uint64_t)p.quarter, (uint32_t)p.cap, (uint32_t)p.join, p.mitre_limit, p.single_sided != 0, TO(&answer)));
         if (done != 1) {
             if (!trapped(h)) fail(h, "TopologyException: found non-noded intersection");
             bag_drop(&answer.areas);

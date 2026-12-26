@@ -22,7 +22,7 @@ static Geom *concave(H h, const Geom *g, double limit, bool is_length, unsigned 
     double *points = room(count * 16);
     pour_points(g, points);
     Answer answer = { 0 };
-    uint64_t done = geos_concave_hull(points, count, limit, is_length, allows_holes, TO(&answer));
+    uint64_t done = unless_stopped(h, geos_concave_hull(points, count, limit, is_length, allows_holes, TO(&answer)));
     free(points);
     if (!done) { trapped(h); bag_drop(&answer.areas); return NULL; }
     if (done == 2) return GEOSConvexHull_r(h, g);
