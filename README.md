@@ -1,41 +1,52 @@
 # geos-blood
 
-Planar polygon geometry in [Blood](https://github.com/anomalyco/blood), with a C interface and a small Python wrapper:
-exact predicates between polygons, clipping to rectangles, validity and a box tree.
+The whole of [GEOS](https://libgeos.org), the geometry library under Shapely, PostGIS and QGIS, written anew in
+[Blood](https://github.com/anomalyco/blood). It has GEOS's own C interface, all 597 functions of version 3.14, so programs
+made for GEOS run on it unchanged. [Shapely](https://github.com/shapely/shapely) 2.2.0 does, and comes out
+**4.3x faster on average**.
 
-This is an independent implementation. It is not affiliated with or endorsed by the GEOS project, no code in it comes
-from GEOS or JTS, and it covers only part of what GEOS does.
+The geometry is in Blood. Objects, reading and writing, and a few short paths are in C, in `c/`. Shapely's Python and its C
+extension are Shapely's own, built from its source as it is. GEOS's C++ interface, which it does not promise to keep stable,
+is not here.
 
-| File | What it has |
-| --- | --- |
-| `exact.blood` | orientation and segment contact, exact for every finite input |
-| `box_tree.blood` | a static box tree |
-| `area.blood` | polygons and multipolygons in flat arrays, their index, bounds and area |
-| `grid.blood` | a raster of one area, for asking it many things |
-| `relate.blood` | `locate`, `intersects`, `covers`, `contains` |
-| `validity.blood` | validity, with the reason |
-| `clip.blood` | clipping to an axis-aligned rectangle |
-| `library.blood` | the C functions, `geometry_*`, which take batches |
-| `include/geometry.h` | their C header, written by the compiler |
-| `c/` | a benchmark of single pairs against GEOS, with no Python on either side |
-| `python/` | the wrapper, an exact oracle, the comparison with Shapely, the benchmark |
+This is an independent implementation, not affiliated with or endorsed by the GEOS project. No code of GEOS was read or copied.
+Some rules follow JTS, which GEOS descends from; [NOTICE](NOTICE) says where.
 
-## Build and test
+## Speed
 
-Needs Blood 0.0.23. On Linux, Blood also needs Clang 16 or later and lld. The library itself needs no Python; the wrapper,
-the comparison with Shapely and the main benchmark do, and they run with [uv](https://docs.astral.sh/uv/).
+Shapely on geos-blood against the same Shapely on GEOS 3.14.1. Over 102 benchmarks the speedup is 4.3x on average (geometric
+mean; the median is 3.3x), and the lowest is a tie.
 
-    # The library is libgeometry.dylib on macOS and libgeometry.so on Linux.
-    blood build geometry --emit cdylib --lto thin --emit-header include/geometry.h -o bin/libgeometry.dylib
+| Task | GEOS | geos-blood | Speedup |
+| --- | ---: | ---: | ---: |
+| Distance between two outlines of 50,000 points | 874 ms | 505 µs | **1730x** |
+| Are 1,000 points in a polygon of 1,000? | 2.5 ms | 39.6 µs | **63x** |
+| Union of 1,000 small polygons | 49.1 ms | 1.7 ms | **30x** |
+| Intersection of two 50,000-point polygons | 16.4 ms | 1.1 ms | **15.0x** |
+| Simplify 50,000 points | 20.1 ms | 1.2 ms | **16.4x** |
+| Is a 50,000-point polygon valid? | 3.1 ms | 379 µs | **8.3x** |
+| Merge 2,000 parcels | 34.1 ms | 6.0 ms | **5.7x** |
+| Intersection of 1,000 small pairs | 11.7 ms | 2.2 ms | **5.2x** |
+| Write 50,000 points as WKT | 5.7 ms | 1.3 ms | **4.3x** |
+| Do 1,000 small pairs intersect? | 414 µs | 110 µs | **3.8x** |
+| Buffer around 50,000 points | 107 ms | 48.9 ms | **2.2x** |
+| Area of 1,000 small polygons | 10.9 µs | 11.0 µs | **1.00x** |
+
+One thread on an Apple M1. The times include Shapely's own share, which is the same on both sides and most of the last row.
+[BENCHMARKS.md](BENCHMARKS.md) has every case.
+
+## Build
+
+Needs Blood 0.0.23, a C compiler and, for Shapely, pkg-config and [uv](https://docs.astral.sh/uv/). On Linux, Blood also needs
+Clang 16 or later and lld.
+
+    ./build.sh          # bin/libgeos_c.1.dylib, or bin/libgeos_c.so.1 on Linux
+    ./shapely_wheel.sh  # bin/shapely-2.2.0-*.whl, with the library in it
+    tests/run.sh        # Shapely's own tests on it, then the same questions to it and to GEOS
     blood check && blood test && blood lint
 
-    export PYTHONPATH=python
-    alias py='uv run --no-project --python 3.13 --with numpy==2.5.5 --with shapely==2.2.0 python'
-    py python/fingerprint.py
-    py python/differential.py --rounds 4
-    py python/bench.py
-
-Every fixture is synthetic and seeded. `differential.py --first 4` starts at another seed, to split a long run.
+Then `uv pip install bin/shapely-2.2.0-*.whl` and use Shapely as always. The wheel is for the machine it was built on. A C
+program needs `include/geos_c.h` and `-lgeos_c`.
 
 | Platform | |
 | --- | --- |
@@ -43,10 +54,38 @@ Every fixture is synthetic and seeded. `differential.py --first 4` starts at ano
 | Windows, Intel Macs | not supported |
 
 A build for x86-64 needs a processor with AVX2 and FMA, as Blood's compiler itself does. Build with `BLOOD_CPU=generic` for
-older ones; the results are the same. They are the same to the last bit on every platform, which `fingerprint.py` checks:
-nothing depends on the system's maths library, and the only fused operations are two that the code asks for by name.
+older ones.
 
-## Use from Python
+## Is it correct?
+
+- Shapely's own tests: 6,808 pass and 7 fail, which are the first and last of the differences below.
+- `tests/answers.py` asks both libraries 73 questions about 3,000 seeded cases each. Predicates, relations, reading, writing and
+  index results are all the same, and so are measures to rounding. Up to 3 in 3,000 buffers or offset curves differ, around
+  borders that cross themselves.
+- Predicates and validity are decided exactly. Over 60,000 random pairs, 346 relations differ from GEOS. 291 of those have
+  invalid input. Of the other 55, exact arithmetic sides with this library in all but one, which is not settled.
+
+### Where it differs from GEOS
+
+- **Voronoi cells with a tolerance** are made. GEOS fails with an error, and five of Shapely's tests expect that.
+- **Fréchet distance and the boundary of several lines** are right where GEOS is not: against brute force, GEOS was wrong in 42 of
+  545 distances, and this library in none.
+- **Curves** are read, written, counted and measured. For anything more this library answers with an error, where GEOS
+  crashed in 38 of the calls tried.
+- **Contested slivers**: when a coverage is cleaned, about 3% of outcomes give an overlap or a gap to another neighbour. The total
+  area is the same.
+- **Repair by the structure method** differs in about 1% of random invalid polygons on whole-number coordinates.
+- **Single-sided buffers, NaN coordinates and hulls of polygons** differ in some odd cases, on purpose.
+- **Written numbers** differ from GEOS in the last digit for 0.7% of random numbers. All read back to the same number.
+- **Interrupting** a call takes effect when the running algorithm is done, not in the middle of it.
+- **Equally near items** of an index can come in another order. Two of Shapely's tests expect GEOS's.
+
+## The batch interface
+
+The library also has `geometry_*` functions, which take many polygons at once in flat arrays (`include/geometry.h`), and
+`python/blood_geometry.py` wraps them for NumPy. They do less, only polygons, their predicates, validity, clipping to rectangles
+and a box tree, but skip the objects: **11x faster than Shapely on GEOS** on average over 78 benchmarks. Single small calls from
+Python are slower, so pass batches.
 
     import numpy as np, shapely
     from blood_geometry import BoxTree, Collection, relate, relate_one, to_shapely
@@ -65,9 +104,9 @@ the interpreter, and the library keeps nothing between calls. So several threads
 
 From C, call `geometry_index` first, or only `geometry_relate_shells` for a single pair of polygons without holes. The
 comments in `library.blood` say what each function takes. A call that traps returns 0 or nothing, and
-`blood_last_trap_code()` tells it apart.
+`blood_rt_last_trap_code()` tells it apart.
 
-## Input
+### Input
 
 Rings are closed, and their direction and starting point do not matter. The layout is that of `shapely.to_ragged_array`; see
 the top of `area.blood`. `geometry_index` checks the offsets and must pass before any other call. A collection has at most
@@ -78,7 +117,7 @@ return some answer, and clipping returns something or a failure code. Validity t
 non-finite coordinates. It applies the full rules: closed rings of three distinct points or more, no self-intersection or
 self-touch, holes in their shell and not in each other, shells apart, and a connected interior.
 
-## What is exact
+### What is exact
 
 - **Orientation and segment contact** are exact for all finite doubles, subnormals and the largest included. A
   floating-point filter decides most calls; the rest are summed exactly, with no overflow or underflow.
@@ -106,45 +145,17 @@ where rounding leaves no gap two polygons are joined, and where it leaves no lan
 - contact along a side or at a point leaves nothing, where GEOS may return a line or a point;
 - coordinate differences must not overflow, so stay below 2^1022.
 
-## Checked against Shapely
+### Its checks
 
-`python/differential.py` compares every answer with Shapely 2.2.0 (GEOS 3.14.1) on seeded random and hand-built shapes, many
-of them an ulp from touching. Where the two differ, exact rational arithmetic decides. Clips must be valid, and their area
-must be within 2^-48 of the largest coordinate squared of the exact one, and so must the symmetric difference with Shapely's.
+    export PYTHONPATH=python
+    alias py='uv run --no-project --python 3.13 --with numpy==2.5.5 --with shapely==2.2.0 python'
+    py python/fingerprint.py              # The results are the same to the last bit on every platform.
+    py python/differential.py --rounds 4  # Compares with Shapely on GEOS; exact rational arithmetic decides.
+    py python/bench.py
 
-26 rounds gave no failures over 73,647 clips, 60,688 validity checks, 283,064 located points and 345,042 batched pairs for
-each of the three predicates. In those, GEOS was the one in error for 62 points, 28 pairs under `covers` and `contains`, and
-one clip.
-
-## Speed
-
-**10x faster than Shapely on average**, over 78 benchmarks on one thread (geometric mean; the median is 8x).
-
-| Task | Shapely | geos-blood | Speedup |
-| --- | ---: | ---: | ---: |
-| Cut a small rectangle out of a 300,000-point coastline | 4.1 ms | 9.4 µs | **438x** |
-| Is a large cell inside a 300,000-point coastline? | 12.5 µs | 84 ns | **150x** |
-| Is a point inside a 10,000-point coastline? | 148 ns | 10 ns | **14x** |
-| Is a 10,000-point polygon valid? | 592 µs | 78 µs | **7.6x** |
-| Do two 30-point polygons intersect? | 1.7 µs | 242 ns | **6.9x** |
-| Find the boxes that overlap a box, among 100,000 | 726 ns | 121 ns | **6.0x** |
-| One 100-point polygon and a cell, one call from Python | 0.9 µs | 2.8 µs | 0.3x |
-
-Times are per item, in batches except for the last row, on an Apple M1 with Shapely 2.2.0 (GEOS 3.14.1). The polygons in rows
-two and three are prepared. The last row is slower because of what a call from Python costs, so pass batches. It is timed
-apart from the 78, which compare that call with preparing and asking in Shapely: 1.0x. Called from C, one pair is on average
-2.2x faster than the quicker of GEOS's two ways of asking.
-
-[BENCHMARKS.md](BENCHMARKS.md) has every case, and where GEOS is faster.
-
-## Not here
-
-`make_valid`, general overlay, buffers, lines, geodesics, and reading or writing formats. Clipping is to rectangles only.
-The index of a large geometry is built again inside a call that needs it, unless the caller built it first and passes it in.
-
-The methods are published ones: Shewchuk's idea of a filter before an exact predicate, with a wide integer sum as the exact
-part; Knuth's two-sum; Cohen and Sutherland's outcodes; a tree packed in the order of a Hilbert curve.
+26 rounds gave no failures over 73,647 clips, 60,688 validity checks, 283,064 located points and 345,042 pairs for each of three
+predicates. In those, GEOS was the one in error for 62 points, 28 pairs and one clip.
 
 ## Licence
 
-[0BSD](LICENSE).
+[0BSD](LICENSE), except for what [NOTICE](NOTICE) lists. A wheel from `shapely_wheel.sh` contains Shapely, which is BSD 3-Clause.

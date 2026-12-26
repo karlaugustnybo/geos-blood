@@ -154,7 +154,6 @@ API Geom *GEOSMinimumClearanceLine_r(H h, const Geom *g) {
 /// What `area_point_inside` of inside.blood answers, for one short ring that crosses its middle height twice, as most
 /// do. False if it is anything else.
 static bool point_inside_few(const Geom *g, Point *place) {
-    // Rounded as there.
     enum { FEW = 24 };
     if (g->type != POLYGON || g->parts != 1 || g->count > FEW || !is_finite(g)) return false;
     const Point *points = (const Point *)g->xy;
