@@ -34,10 +34,10 @@ pub struct Graph {
 }
 
 @inline
-priv fn Graph.is_gone(graph: Graph, piece: u64) -> bool { graph.places[2 * piece] == NO_ENTRY }
+pub fn Graph.is_gone(graph: Graph, piece: u64) -> bool { graph.places[2 * piece] == NO_ENTRY }
 
 @inline
-priv fn Graph.start_of(graph: Graph, half: u64) -> u64 {
+pub fn Graph.start_of(graph: Graph, half: u64) -> u64 {
     let piece = graph.network.list[half / 2]
     if half % 2 == 0 { piece.from } else { piece.to }
 }
@@ -50,7 +50,7 @@ pub fn Graph.left(graph: Graph, piece: u64) -> Depth { deeper(graph.right[piece]
 
 /// The next half-edge counterclockwise around the node.
 @inline
-priv fn Graph.next_around(graph: Graph, half: u64) -> u64 {
+pub fn Graph.next_around(graph: Graph, half: u64) -> u64 {
     let node = graph.start_of(half)
     let place = graph.places[half] + 1
     graph.spokes[if place == graph.fan_ends[node] { graph.fans[node] } else { place }].half
@@ -59,6 +59,22 @@ priv fn Graph.next_around(graph: Graph, half: u64) -> u64 {
 /// Order the pieces around each node. Pieces that are the same edge become one, and those that then have the
 /// same on both sides, and are no line, fall away.
 pub fn Graph.new(strands: Strands, move network: Network) -> Graph {
+    let graph = Graph.fan_out(strands, network)
+    let is_gone = Vec.filled<bool>(graph.right.len(), false)
+    for node in 0..graph.network.nodes.len() { graph.merge_doubles(strands, node, graph.network.nodes[node], mut is_gone) }
+    for number in 0..is_gone.len() {
+        let weight = graph.network.list[number].weight
+        if weight.a != 0 { weight.lines = weight.lines & 11 }
+        if weight.b != 0 { weight.lines = weight.lines & 7 }
+        graph.network.list[number].weight = weight
+        if weight.a == 0 && weight.b == 0 && weight.lines == 0 { is_gone[number] = true }
+    }
+    graph.leave_out(is_gone)
+    graph
+}
+
+/// Order the pieces around each node, and no more. `places` is for `leave_out` to fill.
+pub fn Graph.fan_out(strands: Strands, move network: Network) -> Graph {
     let pieces = network.list.len()
     let nodes = network.nodes.len()
     let graph = Graph {
@@ -83,31 +99,28 @@ pub fn Graph.new(strands: Strands, move network: Network) -> Graph {
         graph.spokes[graph.fan_ends[piece.to]] = Spoke { half: 2 * number + 1, target: last }
         graph.fan_ends[piece.to] += 1
     }
-    let is_double = Vec.filled<bool>(pieces, false)
-    for node in 0..nodes {
-        let p = graph.network.nodes[node]
-        sort_fan(p, mut graph.spokes[graph.fans[node]..graph.fan_ends[node]])
-        graph.merge_doubles(strands, node, p, mut is_double)
-    }
-    for piece in mut graph.network.list {
-        if piece.weight.a != 0 { piece.weight.lines = piece.weight.lines & 11 }
-        if piece.weight.b != 0 { piece.weight.lines = piece.weight.lines & 7 }
-    }
+    for node in 0..nodes { sort_fan(graph.network.nodes[node], mut graph.spokes[graph.fans[node]..graph.fan_ends[node]]) }
+    graph
+}
+
+/// Take pieces out of the fans, and note where the others are.
+pub fn Graph.leave_out(mut graph: Graph, is_gone: [bool]) {
     let kept: u64 = 0
-    for node in 0..nodes {
+    for node in 0..graph.network.nodes.len() {
         let start = graph.fans[node]
         graph.fans[node] = kept
         for i in start..graph.fan_ends[node] {
             let spoke = graph.spokes[i]
-            let weight = graph.network.list[spoke.half / 2].weight
-            if is_double[spoke.half / 2] || (weight.a == 0 && weight.b == 0 && weight.lines == 0) { continue }
+            if is_gone[spoke.half / 2] {
+                graph.places[spoke.half] = NO_ENTRY
+                continue
+            }
             graph.places[spoke.half] = kept
             graph.spokes[kept] = spoke
             kept += 1
         }
         graph.fan_ends[node] = kept
     }
-    graph
 }
 
 const FAN_SHORT_MAX: u64 = 12

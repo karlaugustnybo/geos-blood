@@ -676,3 +676,17 @@ pub fn union_of_coverage(
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
     1
 }
+
+/// Polygons from lines, by the number of a `FaceRule`. Answers 0 for a trap, 1 when done, and 2 if the polygons may overlap.
+@export("geos_polygonize")
+pub fn polygonize(points: [geometry.Point], lines: [u64], rule: u32, mut uses: [u64], to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    let face_rule = match rule {
+        0 => geometry.FaceRule.All
+        1 => geometry.FaceRule.Apart
+        _ => geometry.FaceRule.Build
+    }
+    let may_overlap = geometry.polygonize(points, lines, face_rule, mut uses, mut parts)
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    if may_overlap { 2 } else { 1 }
+}

@@ -1,0 +1,392 @@
+// The polygons that lines make where they meet at their ends.
+namespace geometry
+
+/// What becomes of the faces between the lines.
+@derive(Copy, Eq)
+pub enum FaceRule {
+    /// Every one is a polygon.
+    All
+    /// Only so many that no two share an edge.
+    Apart
+    /// Those in an odd number of the rings around each other, as one area.
+    Build
+}
+
+/// What a line is good for. Lines that lead nowhere count up from LINE_IS_DANGLE, in the order they are taken away.
+pub const LINE_IN_RING: u64 = 0
+pub const LINE_IS_CUT: u64 = 1
+pub const LINE_IS_DANGLE: u64 = 2
+
+/// The boundaries of the faces, each cut into rings that come through a node only once. A face is on the right of
+/// its rings, so that shells run clockwise.
+priv struct Outlines {
+    points: Vec<Point>
+    /// Where each ring is in `points`, and in `halves`.
+    rings: Vec<Loop>
+    edges: Vec<Loop>
+    halves: Vec<u64>
+    is_hole: Vec<bool>
+    is_valid: Vec<bool>
+    /// The ring of a shell itself, and of a hole its shell or NO_ENTRY.
+    shells: Vec<u64>
+    /// The ring that has each half-edge.
+    ring_of: Vec<u64>
+}
+
+/// Polygons from lines, which meet only where both end: other crossings are not looked for. `uses` says what each
+/// line is good for, and the lines of `parts` are rings that are not valid. Answers whether parts of the result may
+/// overlap, as lines meet elsewhere.
+pub fn polygonize(points: [Point], lines: [u64], rule: FaceRule, mut uses: [u64], mut parts: Parts) -> bool {
+    let strands = Strands.new()
+    let line_of: Vec<u64> = []
+    let network = Network { nodes: [], list: [], whole_rings: [] }
+    let numbers = NodeNumbers.new(2 * lines.len())
+    strands.points.reserve(points.len())
+    for line in 1..lines.len() {
+        strands.add(points[lines[line - 1]..lines[line]], false, Weight { a: 0, b: 0, lines: 1 })
+        if strands.list.len() == line_of.len() { continue }
+        let strand = strands.list[line_of.len()]
+        let from = numbers.number(mut network.nodes, strands.points[strand.start])
+        let to = numbers.number(mut network.nodes, strands.points[strand.end])
+        network.list.push(Piece {
+            from: from, to: to, strand: line_of.len(), lo: strand.start + 1, hi: strand.end, is_past_start: false, weight: strand.weight
+        })
+        line_of.push(line - 1)
+    }
+    let graph = Graph.fan_out(strands, network)
+    let line_uses = Vec.filled<u64>(line_of.len(), LINE_IN_RING)
+    let has_rings = graph.find_uses(mut line_uses)
+    for number in 0..line_of.len() { uses[line_of[number]] = line_uses[number] }
+    if !has_rings { return false }
+
+    let outlines = graph.outlines(strands)
+    let is_clean = meets_at_ends_only(strands)
+    outlines.find_valid(is_clean)
+    outlines.find_shells(is_clean)
+    outlines.give_invalid(mut parts)
+    match rule {
+        .All => outlines.give_faces([outlines.shells[ring] == ring for ring in 0..outlines.rings.len()], mut parts.areas)
+        .Apart => outlines.give_faces(outlines.apart(), mut parts.areas)
+        .Build => {
+            let is_in = outlines.built()
+            if !is_clean {
+                outlines.give_faces(is_in, mut parts.areas)
+                return true
+            }
+            for number in 0..graph.right.len() {
+                if graph.is_gone(number) { continue }
+                let left = outlines.is_side_in(is_in, 2 * number + 1)
+                let right = outlines.is_side_in(is_in, 2 * number)
+                graph.right[number] = Depth { a: if right { 1 } else { 0 }, b: 0 }
+                graph.network.list[number].weight = Weight { a: (if left { 1i32 } else { 0i32 }) - (if right { 1i32 } else { 0i32 }), b: 0, lines: 0 }
+            }
+            let outcome = graph.take(strands, .Union, true, mut parts)
+            assert outcome == .Done
+        }
+    }
+    false
+}
+
+/// Find the lines that lead nowhere, and those with the same face on both sides, and take them out of the graph.
+/// False if no line is left.
+priv fn Graph.find_uses(mut graph: Graph, mut uses: Vec<u64>) -> bool {
+    let nodes = graph.network.nodes.len()
+    let is_gone = Vec.filled<bool>(uses.len(), false)
+    let degrees = [graph.fan_ends[node] - graph.fans[node] for node in 0..nodes]
+    let left = uses.len()
+    let dangles = 0u64
+    let ends: Vec<u64> = []
+    for node in 0..nodes {
+        if degrees[node] == 1 { ends.push(node) }
+    }
+    ends.sort_by({ (a: u64, b: u64) -> Ordering =>
+        let p = graph.network.nodes[a]
+        let q = graph.network.nodes[b]
+        if p.x > q.x || (p.x == q.x && p.y > q.y) { .Less } else { .Greater }
+    })
+    for first in ends {
+        let node = first
+        while degrees[node] == 1 {
+            let i = graph.fans[node]
+            while is_gone[graph.spokes[i].half / 2] { i += 1 }
+            let half = graph.spokes[i].half
+            is_gone[half / 2] = true
+            uses[half / 2] = LINE_IS_DANGLE + dangles
+            dangles += 1
+            left -= 1
+            degrees[node] = 0
+            node = graph.start_of(half ^ 1)
+            degrees[node] -= 1
+        }
+    }
+    graph.leave_out(is_gone)
+    if left == 0 { return false }
+
+    let face_of = Vec.filled<u64>(2 * uses.len(), NO_ENTRY)
+    for start in 0..face_of.len() {
+        if face_of[start] != NO_ENTRY || is_gone[start / 2] { continue }
+        let half = start
+        while face_of[half] == NO_ENTRY {
+            face_of[half] = start
+            half = graph.next_around(half ^ 1)
+        }
+    }
+    let has_cuts = false
+    for number in 0..uses.len() {
+        if is_gone[number] || face_of[2 * number] != face_of[2 * number + 1] { continue }
+        is_gone[number] = true
+        uses[number] = LINE_IS_CUT
+        has_cuts = true
+        left -= 1
+    }
+    if has_cuts { graph.leave_out(is_gone) }
+    left > 0
+}
+
+priv fn Graph.outlines(graph: Graph, strands: Strands) -> Outlines {
+    let halves = 2 * graph.right.len()
+    let outlines = Outlines {
+        points: Vec.with_capacity<Point>(2 * strands.points.len()), rings: [], edges: [], halves: Vec.with_capacity<u64>(halves)
+        is_hole: [], is_valid: [], shells: [], ring_of: Vec.filled<u64>(halves, NO_ENTRY)
+    }
+    let path: Vec<u64> = []
+    let place_on_path = Vec.filled<u64>(graph.network.nodes.len(), NO_ENTRY)
+    let is_used = Vec.filled<bool>(halves, false)
+    for start in 0..halves {
+        if is_used[start] || graph.is_gone(start / 2) { continue }
+        let first_ring = outlines.rings.len()
+        let half = start
+        while true {
+            let node = graph.start_of(half)
+            if place_on_path[node] != NO_ENTRY { outlines.close(strands, graph, place_on_path[node], mut path, mut place_on_path) }
+            if is_used[half] { break }
+            is_used[half] = true
+            place_on_path[node] = path.len()
+            path.push(half)
+            half = graph.next_around(half ^ 1)
+        }
+        outlines.note_shell(first_ring)
+    }
+    outlines
+}
+
+/// Make a ring of the path from `first` on, and take that off it.
+priv fn Outlines.close(
+    mut outlines: Outlines, strands: Strands, graph: Graph, first: u64, mut path: Vec<u64>, mut place_on_path: Vec<u64>
+) {
+    let ring = outlines.rings.len()
+    let start = outlines.points.len()
+    let start_half = outlines.halves.len()
+    for half in path[first..path.len()] {
+        place_on_path[graph.start_of(half)] = NO_ENTRY
+        append_piece(strands, graph.network, half / 2, half % 2 == 1, mut outlines.points)
+        outlines.halves.push(half)
+        outlines.ring_of[half] = ring
+    }
+    path.truncate(first)
+    outlines.points.push(outlines.points[start])
+    outlines.rings.push(Loop { start: start, end: outlines.points.len() })
+    outlines.edges.push(Loop { start: start_half, end: outlines.halves.len() })
+    outlines.is_hole.push(ring_is_ccw(outlines.points, start, outlines.points.len() - 1))
+    outlines.shells.push(NO_ENTRY)
+    outlines.is_valid.push(outlines.points.len() - start > 3)
+}
+
+/// The rings from `first` on are one face. If one of them alone is a shell, it has the others as holes.
+priv fn Outlines.note_shell(mut outlines: Outlines, first: u64) {
+    let shell = NO_ENTRY
+    for ring in first..outlines.rings.len() {
+        if outlines.is_hole[ring] { continue }
+        if shell != NO_ENTRY { return }
+        shell = ring
+    }
+    for ring in first..outlines.rings.len() { outlines.shells[ring] = shell }
+}
+
+/// Whether no line comes through a point of another, or of itself, but where both have an end.
+priv fn meets_at_ends_only(strands: Strands) -> bool {
+    let index = StrandIndex.new(strands, 0.0)
+    let no_spots = Spots.new(0.0)
+    let cuts = find_cuts(strands, index, 0.0, mut no_spots)
+    if cuts.inside.len() > 0 || cuts.has_doubles { return false }
+    for strand in strands.list {
+        for i in strand.start + 1..strand.end { if cuts.is_at(i) { return false } }
+    }
+    true
+}
+
+priv fn Outlines.find_valid(mut outlines: Outlines, is_clean: bool) {
+    if is_clean { return }
+    let room = IndexRoom.new()
+    for ring in 0..outlines.rings.len() {
+        if !outlines.is_valid[ring] { continue }
+        let part = outlines.points[outlines.rings[ring].start..outlines.rings[ring].end]
+        let whole: [u64] = [0, part.len()]
+        let one: [u64] = [0, 1]
+        outlines.is_valid[ring] = validity(part, whole, one, mut room) == .Valid
+    }
+}
+
+/// Every shell has itself, and every hole the shell around it.
+priv fn Outlines.find_shells(mut outlines: Outlines, is_clean: bool) {
+    let shells: Vec<u64> = []
+    let loose: Vec<u64> = []
+    for ring in 0..outlines.rings.len() {
+        if !outlines.is_valid[ring] {
+            outlines.shells[ring] = NO_ENTRY
+            continue
+        }
+        if !outlines.is_hole[ring] {
+            outlines.shells[ring] = ring
+            shells.push(ring)
+            continue
+        }
+        let shell = outlines.shells[ring]
+        if shell != NO_ENTRY && outlines.is_valid[shell] { continue }
+        loose.push(ring)
+    }
+    if shells.len() == 0 || loose.len() == 0 { return }
+    let owners = owners_of(outlines.points, [outlines.rings[ring] for ring in shells], [outlines.rings[ring] for ring in loose], true, !is_clean)
+    for i in 0..loose.len() { outlines.shells[loose[i]] = if owners[i] == NO_ENTRY { NO_ENTRY } else { shells[owners[i]] } }
+}
+
+/// The rings that are not valid, smallest first, but none whose lines are all in others before it.
+priv fn Outlines.give_invalid(outlines: Outlines, mut parts: Parts) {
+    let found: Vec<(f64, u64)> = []
+    for ring in 0..outlines.rings.len() {
+        if outlines.is_valid[ring] { continue }
+        let box = box_of_points(outlines.points, outlines.rings[ring].start, outlines.rings[ring].end - 1)
+        found.push(((box.max_x - box.min_x) * (box.max_y - box.min_y), ring))
+    }
+    if found.len() == 0 { return }
+    found.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } })
+    let is_seen = Vec.filled<bool>(outlines.ring_of.len() / 2, false)
+    for (_, ring) in found {
+        let is_new = false
+        for half in outlines.halves[outlines.edges[ring].start..outlines.edges[ring].end] {
+            if !is_seen[half / 2] { is_new = true }
+            is_seen[half / 2] = true
+        }
+        if !is_new { continue }
+        append_points(mut parts.line_points, outlines.points[outlines.rings[ring].start..outlines.rings[ring].end])
+        parts.lines.push(parts.line_points.len())
+    }
+}
+
+/// Write the shells that are in, with their holes.
+priv fn Outlines.give_faces(outlines: Outlines, is_in: [bool], mut result: Clipped) {
+    let holes: Vec<(u64, u64)> = []
+    for ring in 0..outlines.rings.len() {
+        let shell = outlines.shells[ring]
+        if shell != NO_ENTRY && shell != ring && is_in[shell] { holes.push((shell, ring)) }
+    }
+    holes.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    let at: u64 = 0
+    for ring in 0..outlines.rings.len() {
+        if outlines.shells[ring] != ring || !is_in[ring] { continue }
+        write_ring(outlines.points, outlines.rings[ring], mut result)
+        while at < holes.len() && holes[at].0 == ring {
+            write_ring(outlines.points, outlines.rings[holes[at].1], mut result)
+            at += 1
+        }
+        result.polygons.push(result.rings.len() - 1)
+    }
+}
+
+/// From one face at the outside of each connected part, every other face inward: in, out, in and so on.
+priv fn Outlines.apart(outlines: Outlines) -> Vec<bool> {
+    let is_in = Vec.filled<bool>(outlines.rings.len(), false)
+    let is_known = Vec.filled<bool>(outlines.rings.len(), false)
+    let is_taken = Vec.filled<bool>(outlines.rings.len(), false)
+    let waiting: Vec<u64> = []
+    let holes: Vec<(u64, u64)> = []
+    for ring in 0..outlines.rings.len() {
+        let shell = outlines.shells[ring]
+        if shell != ring {
+            if shell != NO_ENTRY { holes.push((shell, ring)) }
+            continue
+        }
+        for half in outlines.halves[outlines.edges[ring].start..outlines.edges[ring].end] {
+            let other = outlines.ring_of[half ^ 1]
+            if !outlines.is_hole[other] || !outlines.is_valid[other] || outlines.shells[other] != NO_ENTRY { continue }
+            if !is_taken[other] {
+                is_taken[other] = true
+                is_known[ring] = true
+                is_in[ring] = true
+                waiting.push(ring)
+            }
+            break
+        }
+    }
+    holes.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) })
+    let hole_starts = Vec.filled<u64>(outlines.rings.len() + 1, 0)
+    for (shell, _) in holes { hole_starts[shell + 1] += 1 }
+    for ring in 0..outlines.rings.len() { hole_starts[ring + 1] += hole_starts[ring] }
+    let next: u64 = 0
+    while next < waiting.len() {
+        let shell = waiting[next]
+        next += 1
+        outlines.pass_on(shell, !is_in[shell], mut is_in, mut is_known, mut waiting)
+        for i in hole_starts[shell]..hole_starts[shell + 1] { outlines.pass_on(holes[i].1, !is_in[shell], mut is_in, mut is_known, mut waiting) }
+    }
+    is_in
+}
+
+/// Say of the shells across a ring whether they are in.
+priv fn Outlines.pass_on(
+    outlines: Outlines, ring: u64, value: bool, mut is_in: Vec<bool>, mut is_known: Vec<bool>, mut waiting: Vec<u64>
+) {
+    for half in outlines.halves[outlines.edges[ring].start..outlines.edges[ring].end] {
+        let shell = outlines.ring_of[half ^ 1]
+        if outlines.shells[shell] != shell || is_known[shell] { continue }
+        is_known[shell] = true
+        is_in[shell] = value
+        waiting.push(shell)
+    }
+}
+
+/// A shell that fills a hole of another face is as many rings deep as that one and one more. Those at even depths are in.
+priv fn Outlines.built(outlines: Outlines) -> Vec<bool> {
+    let parents = Vec.filled<u64>(outlines.rings.len(), NO_ENTRY)
+    for ring in 0..outlines.rings.len() {
+        let around = outlines.shells[ring]
+        if around == NO_ENTRY || around == ring { continue }
+        let edges = outlines.halves[outlines.edges[ring].start..outlines.edges[ring].end]
+        let filler = outlines.ring_of[edges[0] ^ 1]
+        if outlines.shells[filler] != filler || outlines.edges[filler].end - outlines.edges[filler].start != edges.len() { continue }
+        let is_same = true
+        for half in edges { if outlines.ring_of[half ^ 1] != filler { is_same = false } }
+        if is_same { parents[filler] = around }
+    }
+    let is_in = Vec.filled<bool>(outlines.rings.len(), false)
+    let is_known = Vec.filled<bool>(outlines.rings.len(), false)
+    let path: Vec<u64> = []
+    for ring in 0..outlines.rings.len() {
+        if outlines.shells[ring] != ring { continue }
+        // Up to one that is known, or that has nothing around it, and back down.
+        let at = ring
+        while !is_known[at] && parents[at] != NO_ENTRY && path.len() < outlines.rings.len() {
+            path.push(at)
+            at = parents[at]
+        }
+        if !is_known[at] {
+            is_known[at] = true
+            is_in[at] = true
+        }
+        let value = is_in[at]
+        while path.len() > 0 {
+            value = !value
+            let shell = path[path.len() - 1]
+            path.truncate(path.len() - 1)
+            is_known[shell] = true
+            is_in[shell] = value
+        }
+    }
+    is_in
+}
+
+@inline
+priv fn Outlines.is_side_in(outlines: Outlines, is_in: [bool], half: u64) -> bool {
+    let shell = outlines.shells[outlines.ring_of[half]]
+    shell != NO_ENTRY && is_in[shell]
+}

@@ -1021,45 +1021,64 @@ priv fn write_polygons(points: [Point], shells: [Loop], holes: [Loop], mut resul
     true
 }
 
-priv fn write_ring(points: [Point], source: Loop, mut result: Clipped) {
+pub fn write_ring(points: [Point], source: Loop, mut result: Clipped) {
     append_points(mut result.points, points[source.start..source.end])
     result.rings.push(result.points.len())
 }
 
-/// Find the innermost shell around each hole.
+/// Find the innermost shell around each hole. False if one has none.
 priv fn find_owners(points: [Point], shells: [Loop], holes: [Loop], mut owned: Vec<(u64, u64)>) -> bool {
+    let owners = owners_of(points, shells, holes, false, true)
+    for hole in 0..holes.len() {
+        if owners[hole] == NO_ENTRY { return false }
+        owned.push((owners[hole], hole))
+    }
+    true
+}
+
+/// The innermost shell around each hole, or `NO_ENTRY`. A hole whose points are all on shells has none, but if
+/// `looks_past`, those shells are left out for that point. Only the first point is looked at unless `tries_all`.
+pub fn owners_of(points: [Point], shells: [Loop], holes: [Loop], looks_past: bool, tries_all: bool) -> Vec<u64> {
     let shell_points: Vec<Point> = []
     let rings: Vec<u64> = [0]
     let boxes: Vec<Box> = []
     for shell in shells {
         boxes.push(box_of_points(points, shell.start, shell.end - 1))
-        for p in points[shell.start..shell.end] { shell_points.push(p) }
+        append_points(mut shell_points, points[shell.start..shell.end])
         rings.push(shell_points.len())
     }
     let polygons = [i for i in 0..rings.len()]
     let room = IndexRoom.new()
     room.index(shell_points, rings, polygons)
     let area = Area.new(shell_points, rings, polygons, BOX_ALL, room.boxes, room.items)
-    for hole in 0..holes.len() {
+    let owners: Vec<u64> = Vec.with_capacity<u64>(holes.len())
+    for hole in holes {
         let owner = NO_ENTRY
-        for p in points[holes[hole].start..holes[hole].end] {
-            owner = ring_around(area, boxes, p)
-            if owner != NO_ENTRY { break }
+        let is_touching = false
+        let box = if looks_past { box_of_points(points, hole.start, hole.end - 1) } else { BOX_ALL }
+        for p in points[hole.start..hole.end] {
+            owner = ring_around(area, boxes, p, looks_past, box, mut is_touching)
+            if owner != NO_ENTRY || !tries_all || (looks_past && !is_touching) { break }
         }
-        if owner == NO_ENTRY { return false }
-        owned.push((owner, hole))
+        owners.push(owner)
     }
-    true
+    owners
 }
 
-/// The innermost ring that `p` is in, or `NO_ENTRY` if it is on a ring or in none. `boxes` has the box of each.
-priv fn ring_around(area: Area, boxes: [Box], p: Point) -> u64 {
+/// The innermost ring that `p` is in, or `NO_ENTRY` if it is in none. Also if it is on one, unless `looks_past`:
+/// then that ring counts for nothing, nor does one whose box has not all of `within`. `boxes` has the box of each.
+priv fn ring_around(area: Area, boxes: [Box], p: Point, looks_past: bool, within: Box, mut is_touching: bool) -> u64 {
     // The rings that a ray from p crosses, once for each run that turns `inside` over.
     let crossed: Vec<u64> = []
+    let touched: Vec<u64> = []
     let cursor = area.cursor(Box { min_x: p.x, min_y: p.y, max_x: std.f64.INFINITY, max_y: p.y })
     while area.next(mut cursor) is .Some(run) {
         let inside = false
-        if run_crosses_ray(area, run.start, run.end, p, mut inside) { return NO_ENTRY }
+        if run_crosses_ray(area, run.start, run.end, p, mut inside) {
+            if !looks_past { return NO_ENTRY }
+            touched.push(run.ring)
+            continue
+        }
         if inside { crossed.push(run.ring) }
     }
     crossed.sort_by({ (a: u64, b: u64) -> Ordering => a.cmp(b) })
@@ -1069,10 +1088,15 @@ priv fn ring_around(area: Area, boxes: [Box], p: Point) -> u64 {
     while start < crossed.len() {
         let end = start + 1
         while end < crossed.len() && crossed[end] == crossed[start] { end += 1 }
-        if (end - start) % 2 == 1 {
+        if (end - start) % 2 == 1 && !has_number(touched, crossed[start]) {
             // One of these rings is in the next, so its box is the smaller one.
             let box = boxes[crossed[start]]
             let extent = box.max_x - box.min_x + (box.max_y - box.min_y)
+            let is_around = !looks_past || (box.min_x <= within.min_x && box.min_y <= within.min_y && box.max_x >= within.max_x && box.max_y >= within.max_y)
+            if !is_around {
+                start = end
+                continue
+            }
             if innermost == NO_ENTRY || extent < extent_least {
                 innermost = crossed[start]
                 extent_least = extent
@@ -1080,5 +1104,12 @@ priv fn ring_around(area: Area, boxes: [Box], p: Point) -> u64 {
         }
         start = end
     }
+    is_touching = touched.len() > 0
     innermost
+}
+
+@inline
+priv fn has_number(numbers: [u64], wanted: u64) -> bool {
+    for number in numbers { if number == wanted { return true } }
+    false
 }
