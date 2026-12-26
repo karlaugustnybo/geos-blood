@@ -1,5 +1,6 @@
 // Length, area and centroid.
 #include "geos.h"
+#include "overlay.h"
 
 double geos_area(LAYER_TYPES);
 double geos_length(LAYER_TYPES);
@@ -36,5 +37,5 @@ API Geom *GEOSGetCentroid_r(H h, const Geom *g) {
     point->srid = g->srid;
     geos_centroid(SHAPE(shape), point->xy, 2);
     if (trapped(h)) { geom_free(point); return NULL; }
-    return point;
+    return on_grid_of(g, point);
 }

@@ -1,5 +1,6 @@
 // Buffers, and the lines beside a line.
 #include "answer.h"
+#include "overlay.h"
 
 uint64_t geos_buffer(
     SHAPE_TYPES, double distance, uint64_t quarter, uint32_t cap, uint32_t join, double mitre_limit, uint32_t is_single_sided, uint64_t to
@@ -62,10 +63,10 @@ static Geom *buffer(H h, const Geom *g, double distance, GEOSBufferParams p) {
     return bag_close(&answer.areas, POLYGON);
 }
 
-API Geom *GEOSBufferWithParams_r(H h, const Geom *g, const GEOSBufferParams *p, double distance) { return buffer(h, g, distance, *p); }
+API Geom *GEOSBufferWithParams_r(H h, const Geom *g, const GEOSBufferParams *p, double distance) { return on_grid_of(g, buffer(h, g, distance, *p)); }
 API Geom *GEOSBufferWithStyle_r(H h, const Geom *g, double distance, int quarter, int cap, int join, double mitre_limit) {
     if (!is_style(h, cap, "endCap") || !is_style(h, join, "join")) return NULL;
-    return buffer(h, g, distance, (GEOSBufferParams){ .cap = cap, .join = join, .quarter = quarter, .mitre_limit = mitre_limit });
+    return on_grid_of(g, buffer(h, g, distance, (GEOSBufferParams){ .cap = cap, .join = join, .quarter = quarter, .mitre_limit = mitre_limit }));
 }
 API Geom *GEOSBuffer_r(H h, const Geom *g, double distance, int quarter) { return GEOSBufferWithStyle_r(h, g, distance, quarter, 1, 1, 5); }
 

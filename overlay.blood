@@ -89,6 +89,10 @@ pub fn Graph.new(strands: Strands, move network: Network) -> Graph {
         sort_fan(p, mut graph.spokes[graph.fans[node]..graph.fan_ends[node]])
         graph.merge_doubles(strands, node, p, mut is_double)
     }
+    for piece in mut graph.network.list {
+        if piece.weight.a != 0 { piece.weight.lines = piece.weight.lines & 11 }
+        if piece.weight.b != 0 { piece.weight.lines = piece.weight.lines & 7 }
+    }
     let kept: u64 = 0
     for node in 0..nodes {
         let start = graph.fans[node]
@@ -353,6 +357,9 @@ const TOLERANCES_MAX: u64 = 5
 const TOLERANCE_SLACKS: f64 = 8.0
 const TOLERANCE_GROWTH: f64 = 16.0
 
+/// Rounding to a lattice makes new crossings only where the lattice itself is rounded.
+const LATTICE_ROUNDS_MAX: u64 = 8
+
 /// Cut everything where it meets, and work out the sides. `.Unsettled` if rounding keeps moving things across.
 /// Places may be less than outside only if `allows_negative`.
 pub fn settle(mut strands: Strands, mut graph: Graph, allows_negative: bool) -> Outcome {
@@ -362,7 +369,7 @@ pub fn settle(mut strands: Strands, mut graph: Graph, allows_negative: bool) -> 
     graph = Graph.new(strands, cut_strands(strands, cuts))
     if !cuts.is_rounded || !cuts.is_risky {
         graph.find_depths(strands, index)
-        if !graph.is_broken { return if !allows_negative && graph.has_negative(strands) { .NotValid } else { .Done } }
+        if !graph.is_broken { return if !allows_negative && graph.conflict(strands).is_some() { .NotValid } else { .Done } }
     }
     let tolerance = TOLERANCE_SLACKS * index.slack
     for _ in 0..TOLERANCES_MAX {
@@ -383,20 +390,37 @@ pub fn settle(mut strands: Strands, mut graph: Graph, allows_negative: bool) -> 
     .Unsettled
 }
 
-/// Whether a place is less than outside: a ring is the wrong way round, or crosses itself.
-priv fn Graph.has_negative(graph: Graph, strands: Strands) -> bool {
+/// A node or point where a place is less than outside: a ring is the wrong way round, or crosses itself.
+pub fn Graph.conflict(graph: Graph, strands: Strands) -> Option<Point> {
     for number in 0..graph.right.len() {
         if graph.is_gone(number) { continue }
         let right = graph.right[number]
         let left = graph.left(number)
-        if right.a < 0 || right.b < 0 || left.a < 0 || left.b < 0 { return true }
+        if right.a < 0 || right.b < 0 || left.a < 0 || left.b < 0 { return .Some(graph.network.nodes[graph.network.list[number].from]) }
     }
     for i in 0..graph.ring_right.len() {
         let right = graph.ring_right[i]
         let left = deeper(right, strands.list[graph.network.whole_rings[i]].weight, 1)
-        if right.a < 0 || right.b < 0 || left.a < 0 || left.b < 0 { return true }
-    }
-    false
+        if right.a < 0 || right.b < 0 || left.a < 0 || left.b < 0 { return .Some(strands.points[strands.list[graph.network.whole_rings[i]].start]) }
+    };
+    .None
+}
+
+/// Like `settle`, but every point ends up on the lattice.
+pub fn settle_on(lattice: Lattice, mut strands: Strands, mut graph: Graph) -> Outcome {
+    for round in 0..LATTICE_ROUNDS_MAX {
+        let index = StrandIndex.new(strands, 0.0)
+        let no_spots = Spots.new(0.0)
+        let cuts = find_cuts(strands, index, 0.0, mut no_spots)
+        if round > 0 && cuts.inside.len() == 0 {
+            graph = Graph.new(strands, cut_strands(strands, cuts))
+            graph.find_depths(strands, index)
+            if graph.is_broken { return .Unsettled }
+            return if graph.conflict(strands).is_some() { .NotValid } else { .Done }
+        }
+        strands = strands.moved_to(lattice, cuts)
+    };
+    .Unsettled
 }
 
 priv fn pieces_as_strands(strands: Strands, graph: Graph) -> Strands {
@@ -458,8 +482,11 @@ priv fn Graph.take_lines(graph: Graph, strands: Strands, operation: Operation, s
         if piece.weight.lines == 0 && operation != .Intersection { continue }
         let right = graph.right[number]
         let left = graph.left(number)
-        let in_a = piece.weight.lines & 1 != 0 || right.a > 0 || left.a > 0
-        let in_b = piece.weight.lines & 2 != 0 || right.b > 0 || left.b > 0
+        let lines = piece.weight.lines
+        // What collapsed counts as a line of its area, unless the rest of the area is around it.
+        if (lines & 4 != 0 && right.a > 0) || (lines & 8 != 0 && right.b > 0) { continue }
+        let in_a = lines & 5 != 0 || right.a > 0 || left.a > 0
+        let in_b = lines & 10 != 0 || right.b > 0 || left.b > 0
         if !holds(operation, in_a, in_b) { continue }
         is_line[number] = true
         append_piece(strands, graph.network, number, false, mut parts.line_points)
@@ -595,33 +622,45 @@ priv fn Tracer.write(tracer: Tracer, mut result: Clipped) -> bool {
     true
 }
 
-/// Add the lines and rings of a geometry, the second one if `is_second`.
-pub fn Strands.add_shape(mut strands: Strands, lines: Area, areas: Area, is_second: bool) {
+/// Add the lines and rings of a geometry, the second one if `is_second`. Edges of areas are marked if `keeps_collapsed`.
+pub fn Strands.add_shape(mut strands: Strands, lines: Area, areas: Area, is_second: bool, keeps_collapsed: bool) {
     let (line_first, line_end) = lines.ring_range()
     for line in line_first..line_end {
         strands.add(lines.points[lines.rings[line]..lines.rings[line + 1]], false, Weight { a: 0, b: 0, lines: if is_second { 2 } else { 1 } })
     }
+    let mark: u64 = if !keeps_collapsed { 0 } else if is_second { 8 } else { 4 }
     for polygon in 1..areas.polygons.len() {
         for ring in areas.polygons[polygon - 1]..areas.polygons[polygon] {
             let start = areas.rings[ring]
             let end = areas.rings[ring + 1] - 1
             let is_left = ring_is_ccw(areas.points, start, end) == (ring == areas.polygons[polygon - 1])
             let sign: i32 = if is_left { 1 } else { -1 }
-            let weight = if is_second { Weight { a: 0, b: sign, lines: 0 } } else { Weight { a: sign, b: 0, lines: 0 } }
+            let weight = if is_second { Weight { a: 0, b: sign, lines: mark } } else { Weight { a: sign, b: 0, lines: mark } }
             strands.add(areas.points[start..end + 1], true, weight)
         }
     }
 }
 
-pub fn overlay(a_lines: Area, a_areas: Area, b_lines: Area, b_areas: Area, operation: Operation, mut parts: Parts) -> Outcome {
+/// Of the first two and the last two together, rounded to the lattice if there is one.
+/// What rounding leaves of an area as a line is in the result if `keeps_collapsed`. If the outcome is `.NotValid`, the only dot is a place where that shows.
+pub fn overlay(
+    a_lines: Area, a_areas: Area, b_lines: Area, b_areas: Area, operation: Operation,
+    lattice: Option<Lattice>, keeps_collapsed: bool, mut parts: Parts
+) -> Outcome {
     let strands = Strands.new()
-    strands.points.reserve(a_lines.points.len() + a_areas.points.len() + b_lines.points.len() + b_areas.points.len())
-    strands.add_shape(a_lines, a_areas, false)
-    strands.add_shape(b_lines, b_areas, true)
-    let graph = Graph.new(strands, Network { nodes: [], list: [], whole_rings: [] })
-    let outcome = settle(mut strands, mut graph, false)
-    if outcome != .Done { return outcome }
     let has_two = (a_lines.points.len() > 0 || a_areas.points.len() > 0) && (b_lines.points.len() > 0 || b_areas.points.len() > 0)
-    let only_areas = a_lines.points.len() == 0 && b_lines.points.len() == 0 && (operation != .Intersection || !has_two)
+    strands.points.reserve(a_lines.points.len() + a_areas.points.len() + b_lines.points.len() + b_areas.points.len())
+    strands.add_shape(a_lines, a_areas, false, keeps_collapsed)
+    strands.add_shape(b_lines, b_areas, true, keeps_collapsed)
+    let graph = Graph.new(strands, Network { nodes: [], list: [], whole_rings: [] })
+    let outcome = match lattice {
+        .Some(lattice) => settle_on(lattice, mut strands, mut graph)
+        .None => settle(mut strands, mut graph, false)
+    }
+    if outcome == .NotValid {
+        if graph.conflict(strands) is .Some(place) { parts.dots.push(place) }
+    }
+    if outcome != .Done { return outcome }
+    let only_areas = !keeps_collapsed && a_lines.points.len() == 0 && b_lines.points.len() == 0 && (operation != .Intersection || !has_two)
     graph.take(strands, operation, only_areas, mut parts)
 }

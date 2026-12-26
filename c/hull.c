@@ -1,6 +1,7 @@
 // Hulls, rectangles and circles around a geometry or within it, its clearance, and a point on it.
 #include "geos.h"
 #include "heights.h"
+#include "overlay.h"
 
 uint64_t geos_hull(const double *, size_t, Point *, size_t);
 void geos_least_rectangle(const Point *, size_t, Point *, size_t);
@@ -75,7 +76,7 @@ API Geom *GEOSConvexHull_r(H h, const Geom *g) {
     if (!c.points) return NULL;
     Geom *hull = answer(h, g, outline(c.points, c.count));
     free(c.points);
-    return with_heights(hull, &g, 1, false);
+    return on_grid_of(g, with_heights(hull, &g, 1, false));
 }
 
 API Geom *GEOSMinimumRotatedRectangle_r(H h, const Geom *g) {

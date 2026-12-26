@@ -1,0 +1,128 @@
+// Rounding to a lattice, the points whose coordinates are whole numbers of steps.
+//
+// Around every point of the lattice is a cell, as large as a step. A cell is hot if a point or a crossing is in it.
+// An edge is replaced by the hot cells that it passes, in a row from middle to middle. This way no two edges cross
+// afterwards, except at points of the lattice, and none moves further than its cell.
+namespace geometry
+
+@derive(Copy)
+pub struct Lattice {
+    /// The size of a step, or 0 if `scale` is the exact one.
+    step: f64
+    /// Steps in a unit.
+    scale: f64
+}
+
+pub fn Lattice.new(step: f64) -> Lattice { Lattice { step: if step > 1.0 { step } else { 0.0 }, scale: 1.0 / step } }
+
+@inline
+priv fn half_up(v: f64) -> f64 {
+    let low = v.floor()
+    if v - low >= 0.5 { low + 1.0 } else { low + 0.0 }
+}
+
+@inline
+priv fn Lattice.scaled(lattice: Lattice, p: Point) -> Point {
+    if lattice.step > 0.0 {
+        Point { x: p.x / lattice.step, y: p.y / lattice.step }
+    } else {
+        Point { x: p.x * lattice.scale, y: p.y * lattice.scale }
+    }
+}
+
+@inline
+priv fn Lattice.unscaled(lattice: Lattice, p: Point) -> Point {
+    if lattice.step > 0.0 {
+        Point { x: p.x * lattice.step, y: p.y * lattice.step }
+    } else {
+        Point { x: p.x / lattice.scale, y: p.y / lattice.scale }
+    }
+}
+
+@inline
+priv fn cell_middle(scaled: Point) -> Point { Point { x: half_up(scaled.x), y: half_up(scaled.y) } }
+
+pub fn Lattice.round(lattice: Lattice, p: Point) -> Point { lattice.unscaled(cell_middle(lattice.scaled(p))) }
+
+/// Whether an edge passes a cell. Of its sides the left and the lower one belong to it.
+priv fn passes_cell(a: Point, b: Point, middle: Point) -> bool {
+    let left = middle.x - 0.5
+    let right = middle.x + 0.5
+    let low = middle.y - 0.5
+    let high = middle.y + 0.5
+    if greater(a.x, b.x) < left || lesser(a.x, b.x) >= right { return false }
+    if greater(a.y, b.y) < low || lesser(a.y, b.y) >= high { return false }
+    if a.x == b.x || a.y == b.y { return true }
+    let first = orientation(a, b, Point { x: left, y: low })
+    if first == 0 { return true }
+    for corner in [Point { x: right, y: high }, Point { x: left, y: high }, Point { x: right, y: low }] {
+        if orientation(a, b, corner) == -first { return true }
+    }
+    false
+}
+
+/// A hot cell on an edge, and how many steps it is from the start.
+@derive(Copy)
+priv struct Passed {
+    middle: Point
+    steps: f64
+}
+
+/// Hot cells, under a tree of their boxes, all in steps.
+priv struct HotCells {
+    middles: Vec<Point>
+    boxes: Vec<Box>
+    items: Vec<u64>
+}
+
+priv fn HotCells.new(move found: Vec<Point>) -> HotCells {
+    let numbers = NodeNumbers.new(found.len())
+    let middles: Vec<Point> = []
+    for middle in found { numbers.number(mut middles, middle) }
+    let leaves = [
+        Box { min_x: middle.x - 0.5, min_y: middle.y - 0.5, max_x: middle.x + 0.5, max_y: middle.y + 0.5 } for middle in middles
+    ]
+    let count = middles.len()
+    let hot = HotCells { middles: middles, boxes: Vec.filled<Box>(box_tree_size(count), BOX_EMPTY), items: Vec.filled<u64>(count, 0) }
+    box_tree_build(leaves, [i for i in 0..count], mut hot.boxes, mut hot.items)
+    hot
+}
+
+/// Everything rounded to the lattice, with points added where an edge passes a hot cell.
+pub fn Strands.moved_to(strands: Strands, lattice: Lattice, cuts: Cuts) -> Strands {
+    let next = Strands { points: Vec.with_capacity<Point>(strands.points.len()), list: Vec.with_capacity<Strand>(strands.list.len()) }
+    if strands.points.len() == 0 { return next }
+    let scaled = [lattice.scaled(p) for p in strands.points]
+    let middles = [cell_middle(p) for p in scaled]
+    for cut in cuts.inside { middles.push(cell_middle(lattice.scaled(cut.point))) }
+    let hot = HotCells.new(middles)
+    let tree = BoxTree.view_of(hot.boxes, hot.items)
+    let row: Vec<Point> = []
+    let passed: Vec<Passed> = []
+    for strand in strands.list {
+        row.clear()
+        row.push(lattice.unscaled(cell_middle(scaled[strand.start])))
+        for i in strand.start..strand.end {
+            let a = scaled[i]
+            let b = scaled[i + 1]
+            let start = cell_middle(a)
+            let end = cell_middle(b)
+            passed.clear()
+            let cursor = tree.cursor(box_of_segment(a, b))
+            while true {
+                let found = tree.next(mut cursor)
+                if found == hot.items.len() { break }
+                let middle = hot.middles[hot.items[found]]
+                if middle == start || middle == end || !passes_cell(a, b, middle) { continue }
+                passed.push(Passed { middle: middle, steps: (middle.x - start.x).abs() + (middle.y - start.y).abs() })
+            }
+            if passed.len() > 1 {
+                passed.sort_by({ (a: Passed, b: Passed) -> Ordering => if a.steps < b.steps { .Less } else if a.steps > b.steps { .Greater } else { .Equal } })
+            }
+            for cell in passed { row.push(lattice.unscaled(cell.middle)) }
+            row.push(lattice.unscaled(end))
+        }
+        next.add(row, strand.is_ring, strand.weight)
+    }
+    next
+}

@@ -317,7 +317,7 @@ pub fn overlay(
     a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64],
     b_line_points: [geometry.Point], b_line_rings: [u64], b_line_polygons: [u64], b_line_boxes: [geometry.Box], b_line_items: [u64],
     b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64],
-    operation: u64, to: u64
+    operation: u64, grid: f64, keeps_collapsed: u32, to: u64
 ) -> u64 {
     let parts = geometry.Parts.new()
     let none = geometry.BOX_ALL
@@ -332,11 +332,16 @@ pub fn overlay(
             2 => geometry.Operation.Difference
             _ => geometry.Operation.Either
         }
+        if grid > 0.0 { .Some(geometry.Lattice.new(grid)) } else { .None }
+        keeps_collapsed != 0
         mut parts
     )
     match outcome {
         .Unsettled => return 2
-        .NotValid => return 3
+        .NotValid => {
+            provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+            return 3
+        }
         .Done => {}
     }
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }

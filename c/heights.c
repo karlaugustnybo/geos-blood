@@ -1,12 +1,14 @@
 // Heights for what an algorithm made in the plane, taken from the geometries it was made of.
 #include "geos.h"
 #include "heights.h"
+#include "overlay.h"
 
 uint64_t geos_edges_at(LAYER_TYPES, const Box *, size_t, double x, double y, double reach, uint64_t *, size_t);
 
-typedef struct { Point *places; double *heights; bool *used; size_t mask; } Table;
+typedef struct { Point *places; double *heights; bool *used; size_t mask; double grid; } Table;
 
 static size_t slot_of(const Table *table, Point p) {
+    if (table->grid > 0) p = round_to(table->grid, p);
     uint64_t x, y;
     double px = p.x + 0.0, py = p.y + 0.0;
     memcpy(&x, &px, 8); memcpy(&y, &py, 8);
@@ -32,7 +34,7 @@ static void note_heights(const Geom *g, void *data) {
         size_t at = slot_of(table, p);
         if (table->used[at]) continue;
         table->used[at] = true;
-        table->places[at] = p;
+        table->places[at] = table->grid > 0 ? round_to(table->grid, p) : p;
         table->heights[at] = g->z[i];
     }
 }
@@ -86,7 +88,7 @@ static double table_height(const Heights *h, Point p) {
     return h->table.used[at] ? h->table.heights[at] : NAN;
 }
 
-/// The mean of the heights that edges have where they pass the point, one for each source.
+/// The mean of the heights that edges have where they pass the point.
 static double edge_height(const Heights *h, Point p) {
     double sum = 0;
     int known = 0;
@@ -94,7 +96,6 @@ static double edge_height(const Heights *h, Point p) {
         if (!h->sources[s]->has_z) continue;
         const Shape *shape = shape_of(h->sources[s]);
         const Layer *layers[2] = { &shape->lines, &shape->areas };
-        double nearest = INFINITY, height = NAN;
         for (int l = 0; l < 2; l++) {
             if (!layers[l]->point_count) continue;
             uint64_t edges[16];
@@ -106,13 +107,10 @@ static double edge_height(const Heights *h, Point p) {
                 if (isnan(bz)) bz = az;
                 double dx = b.x - a.x, dy = b.y - a.y, square = dx * dx + dy * dy;
                 if (isnan(az) || !(square > 0)) continue;
-                double off = fabs((p.x - a.x) * dy - (p.y - a.y) * dx) / sqrt(square);
-                if (off >= nearest) continue;
-                nearest = off;
-                height = az + (bz - az) * fmin(1, hypot(p.x - a.x, p.y - a.y) / sqrt(square));
+                sum += az + (bz - az) * fmin(1, hypot(p.x - a.x, p.y - a.y) / sqrt(square));
+                known++;
             }
         }
-        if (!isnan(height)) { sum += height; known++; }
     }
     return known ? sum / known : NAN;
 }
@@ -147,7 +145,7 @@ static void raise(const Heights *h, Geom **place) {
     *place = raised;
 }
 
-Geom *with_heights(Geom *result, const Geom *const *sources, int count, bool interpolates) {
+static Geom *give_heights(double grid, Geom *result, const Geom *const *sources, int count, bool interpolates) {
     if (!result) return NULL;
     bool any = false;
     size_t points = 0;
@@ -158,7 +156,7 @@ Geom *with_heights(Geom *result, const Geom *const *sources, int count, bool int
     if (!any || result->has_z) return result;
     size_t size = 16;
     while (size < 2 * points) size *= 2;
-    Heights h = { sources, count, { room(size * sizeof(Point)), room(size * 8), calloc(size, 1), size - 1 }, { .mean = NAN }, 0, interpolates };
+    Heights h = { sources, count, { room(size * sizeof(Point)), room(size * 8), calloc(size, 1), size - 1, grid }, { .mean = NAN }, 0, interpolates };
     if (!h.table.used) abort();
     for (int i = 0; i < count; i++) each_leaf(sources[i], note_heights, &h.table);
     if (interpolates) {
@@ -166,8 +164,16 @@ Geom *with_heights(Geom *result, const Geom *const *sources, int count, bool int
         Box b = h.terrain.box;
         // Where edges cross is known to within rounding, or to within the distance that places were moved.
         h.reach = 1e-12 * fmax(fmax(fabs(b.min_x), fabs(b.max_x)), fmax(fabs(b.min_y), fabs(b.max_y)));
+        if (grid > 0) h.reach += 0.75 * grid;
     }
     raise(&h, &result);
     free(h.table.places); free(h.table.heights); free(h.table.used);
     return result;
+}
+
+Geom *with_heights(Geom *result, const Geom *const *sources, int count, bool interpolates) {
+    return give_heights(0, result, sources, count, interpolates);
+}
+Geom *with_heights_on(double grid, Geom *result, const Geom *const *sources, int count) {
+    return give_heights(grid, result, sources, count, true);
 }

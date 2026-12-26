@@ -8,7 +8,8 @@
 namespace geometry
 
 /// What an edge means for two geometries: how much deeper inside each its left side is than its right side, and
-/// of which it is a line (1 for the first, 2 for the second).
+/// of which it is a line (1 for the first, 2 for the second). An edge of an area may be marked too (4 and 8), and
+/// keeps that mark if nothing of the area is left on either side, as after rounding.
 @derive(Copy, Eq)
 pub struct Weight {
     pub a: i32
@@ -566,7 +567,7 @@ pub struct Network {
 }
 
 /// Numbers for points, the same for equal ones.
-priv struct NodeNumbers {
+pub struct NodeNumbers {
     slots: Vec<u64>
     mask: u64
 }
@@ -578,13 +579,13 @@ priv fn mixed_bits(x: f64, y: f64) -> u64 {
     (mixed ^ (mixed >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 32
 }
 
-priv fn NodeNumbers.new(count: u64) -> NodeNumbers {
+pub fn NodeNumbers.new(count: u64) -> NodeNumbers {
     let size: u64 = 16
     while size < 2 * count { size *= 2 }
     NodeNumbers { slots: Vec.filled<u64>(size, NO_ENTRY), mask: size - 1 }
 }
 
-priv fn NodeNumbers.number(mut numbers: NodeNumbers, mut nodes: Vec<Point>, p: Point) -> u64 {
+pub fn NodeNumbers.number(mut numbers: NodeNumbers, mut nodes: Vec<Point>, p: Point) -> u64 {
     let slot = mixed_bits(p.x, p.y) & numbers.mask
     while true {
         let found = numbers.slots[slot]
