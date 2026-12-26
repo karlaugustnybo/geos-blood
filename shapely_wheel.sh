@@ -30,6 +30,6 @@ uv build --wheel --python "${PYTHON:-3.13}" --out-dir "$work/wheel" "$work/$name
 # Copy the library into the wheel.
 case $(uname) in
     Darwin) uvx --from delocate==0.13.0 delocate-wheel -w bin "$work"/wheel/*.whl ;;
-    *) uvx --from auditwheel==6.4.2 --with patchelf==0.17.2.4 auditwheel repair --plat "linux_$(uname -m)" -w bin "$work"/wheel/*.whl ;;
+    *) uvx --from auditwheel==6.4.2 --with patchelf==0.17.2.4 auditwheel repair -w bin "$work"/wheel/*.whl ;;
 esac
 ls bin/shapely-*.whl
