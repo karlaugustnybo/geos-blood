@@ -1,0 +1,700 @@
+// Rings and lines cut where they meet, so that what is left is a plane graph: pieces that share nothing but
+// their ends, and the points where pieces end.
+//
+// Which edges meet is decided exactly. A crossing is then rounded to the nearest point there is, a few ulps from
+// both edges, so an edge moves a little when it is cut there. That is harmless unless something else is as near,
+// which `Cuts.is_risky` tells. Then points nearer than a tolerance are made one, an edge is cut at every point that
+// near to it, and the pieces are cut again, until nothing new is found.
+namespace geometry
+
+/// What an edge means for two geometries: how much deeper inside each its left side is than its right side, and
+/// of which it is a line (1 for the first, 2 for the second).
+@derive(Copy, Eq)
+pub struct Weight {
+    pub a: i32
+    pub b: i32
+    pub lines: u64
+}
+
+/// points[start..=end], joined in a row. A ring ends where it starts, and may be cut nowhere. Anything else has
+/// a node at each end.
+@derive(Copy)
+pub struct Strand {
+    pub start: u64
+    pub end: u64
+    pub is_ring: bool
+    pub weight: Weight
+}
+
+pub struct Strands {
+    /// No two in a row are equal.
+    pub points: Vec<Point>
+    pub list: Vec<Strand>
+}
+
+pub fn Strands.new() -> Strands { Strands { points: [], list: [] } }
+
+/// Add points in a row, repeats left out. Nothing is added if they are all one point.
+pub fn Strands.add(mut strands: Strands, part: [Point], is_ring: bool, weight: Weight) {
+    let start = strands.points.len()
+    append_points(mut strands.points, part)
+    let kept = start + 1
+    for i in start + 1..start + part.len() {
+        let p = strands.points[i]
+        if p == strands.points[kept - 1] { continue }
+        if kept != i { strands.points[kept] = p }
+        kept += 1
+    }
+    strands.points.truncate(kept)
+    if kept < start + 2 {
+        strands.points.truncate(start)
+        return
+    }
+    strands.list.push(Strand { start: start, end: kept - 1, is_ring: is_ring, weight: weight })
+}
+
+/// Edges in a row of one strand, edge i from point i to i + 1.
+@derive(Copy)
+priv struct Row {
+    strand: u64
+    start: u64
+    end: u64
+}
+
+/// The edges of strands in runs of eight, under a tree of their boxes, each a little too large.
+pub struct StrandIndex {
+    rows: Vec<Row>
+    boxes: Vec<Box>
+    items: Vec<u64>
+    /// What is nearer than this to an edge is looked at.
+    pub slack: f64
+}
+
+const STRANDS_UNSORTED_MAX: u64 = 4
+/// Sixteen ulps of the largest coordinate.
+const SLACK_RELATIVE: f64 = 1.7763568394002505e-15
+
+pub fn StrandIndex.new(strands: Strands, tolerance: f64) -> StrandIndex {
+    let whole = BOX_EMPTY
+    let list: [Strand] = strands.list
+    let points: [Point] = strands.points
+    let count: u64 = 0
+    for strand in list { count += (strand.end - strand.start + RUN_EDGES - 1) / RUN_EDGES }
+    let index = StrandIndex {
+        rows: Vec.with_capacity<Row>(count), boxes: Vec.with_capacity<Box>(box_tree_size(count)), items: [], slack: 0.0
+    }
+    let order: Vec<u64> = []
+    if list.len() > STRANDS_UNSORTED_MAX {
+        order = hilbert_order([box_of_points(points, strand.start, strand.end) for strand in list])
+    }
+    for place in 0..list.len() {
+        let number = if order.len() > 0 { order[place] } else { place }
+        let strand = list[number]
+        let start = strand.start
+        while start < strand.end {
+            let end = std.num.min(start + RUN_EDGES, strand.end)
+            let box = if end - start == RUN_EDGES { box_of_full_run(points[start..end + 1]) } else { box_of_points(points, start, end) }
+            whole = box_union(whole, box)
+            index.rows.push(Row { strand: number, start: start, end: end })
+            index.boxes.push(box)
+            start = end
+        }
+    }
+    if count == 0 { return index }
+    index.slack = greater(tolerance, slack_of(whole))
+    for box in mut index.boxes { box = widened(box, index.slack) }
+    index.items = Vec.filled<u64>(count, 0)
+    while index.boxes.len() < box_tree_size(count) { index.boxes.push(BOX_EMPTY) }
+    box_tree_fill(count, mut index.boxes)
+    index
+}
+
+/// No rounding moves anything in this box further.
+priv fn slack_of(whole: Box) -> f64 {
+    SLACK_RELATIVE * greater(greater(whole.max_x, -whole.min_x), greater(whole.max_y, -whole.min_y))
+}
+
+@inline
+priv fn widened(box: Box, by: f64) -> Box {
+    Box { min_x: box.min_x - by, min_y: box.min_y - by, max_x: box.max_x + by, max_y: box.max_y + by }
+}
+
+/// A node inside the edge that starts at point `edge`.
+@derive(Copy)
+pub struct EdgeCut {
+    pub edge: u64
+    /// Greater further along the edge.
+    along: f64
+    pub point: Point
+}
+
+pub struct Cuts {
+    /// One bit for each point: whether it is a node.
+    pub at_points: Vec<u64>
+    /// In order along the strands, once sorted.
+    pub inside: Vec<EdgeCut>
+    /// Whether a node was rounded.
+    pub is_rounded: bool
+    /// Whether something is so near a node or an edge that rounding may have put it on the wrong side.
+    pub is_risky: bool
+    /// Whether there is a node where no strand ends.
+    pub is_new: bool
+}
+
+@inline
+pub fn Cuts.is_at(cuts: Cuts, i: u64) -> bool { (cuts.at_points[i / 64] >> (i % 64)) & 1 == 1 }
+
+@inline
+priv fn Cuts.set(mut cuts: Cuts, i: u64) { cuts.at_points[i / 64] = cuts.at_points[i / 64] | (1u64 << (i % 64)) }
+
+/// Find all the places where strands meet each other or themselves, or come nearer than the tolerance if there is
+/// one. With one, `spots` has all points of the strands.
+pub fn find_cuts(strands: Strands, index: StrandIndex, tolerance: f64, mut spots: Spots) -> Cuts {
+    let cuts = Cuts {
+        at_points: Vec.filled<u64>(strands.points.len() / 64 + 1, 0), inside: []
+        is_rounded: false, is_risky: false, is_new: false
+    }
+    for strand in strands.list {
+        if strand.is_ring { continue }
+        cuts.set(strand.start)
+        cuts.set(strand.end)
+    }
+    let count = index.rows.len()
+    if count == 0 { return cuts }
+    let finder = Finder { points: strands.points, strands: strands.list, slack: index.slack, tolerance: tolerance }
+    let tree = BoxTree.view_of(index.boxes, index.items)
+    if tree.level_count < 3 {
+        for first in 0..count {
+            finder.compare_with_itself(index.rows[first], mut cuts)
+            for second in first + 1..count {
+                if !boxes_meet(index.boxes[first], index.boxes[second]) { continue }
+                finder.compare(index.rows[first], index.rows[second], box_common(index.boxes[first], index.boxes[second]), mut cuts)
+            }
+        }
+    } else {
+        compare_all(finder, tree, index, mut cuts)
+    }
+    if tolerance > 0.0 { finder.move_to_spots(mut cuts, mut spots) }
+    if cuts.inside.len() > 1 { sort_cuts(mut cuts, index.slack) }
+    cuts
+}
+
+/// Compare the tree with itself, from the root down.
+priv fn compare_all(finder: Finder, tree: BoxTree, index: StrandIndex, mut cuts: Cuts) {
+    // Depth first, so never more than 64 pairs for each level.
+    let waiting: Vec<NodePair> = [NodePair { level: tree.level_count - 1, first: 0, second: 0 }]
+    while waiting.len() > 0 {
+        let pair = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let below = pair.level - 1
+        let children = tree.level_starts[pair.level] - tree.level_starts[below]
+        let child_first = pair.first * FANOUT
+        for child in child_first..std.num.min(child_first + FANOUT, children) {
+            let box = tree.boxes[tree.level_starts[below] + child]
+            let found = tree.children_that_meet(box, below, pair.second)
+            // Of one node with itself, each pair of children comes up once.
+            if pair.first == pair.second { found = found & (0xffu64 << (child - child_first)) }
+            while found != 0 {
+                let other = pair.second * FANOUT + found.trailing_zeros()
+                found = found & (found - 1)
+                if below > 0 {
+                    waiting.push(NodePair { level: below, first: child, second: other })
+                } else if other == child {
+                    finder.compare_with_itself(index.rows[child], mut cuts)
+                } else {
+                    finder.compare(index.rows[child], index.rows[other], box_common(box, tree.boxes[other]), mut cuts)
+                }
+            }
+        }
+    }
+}
+
+/// A piece this short, counted in slacks, may be turned by rounding, or lie across another edge without an end near it.
+const GAP_SLACKS_MIN: f64 = 1_048_576.0
+
+priv fn sort_cuts(mut cuts: Cuts, slack: f64) {
+    cuts.inside.sort_by({ (a: EdgeCut, b: EdgeCut) -> Ordering =>
+        if a.edge != b.edge { a.edge.cmp(b.edge) } else if a.along < b.along { .Less } else if a.along > b.along { .Greater } else { .Equal }
+    })
+    let kept: u64 = 1
+    for i in 1..cuts.inside.len() {
+        let before = cuts.inside[kept - 1]
+        let here = cuts.inside[i]
+        if here.edge == before.edge {
+            if here.point == before.point { continue }
+            if here.along - before.along < GAP_SLACKS_MIN * slack { cuts.is_risky = true }
+        }
+        cuts.inside[kept] = here
+        kept += 1
+    }
+    cuts.inside.truncate(kept)
+}
+
+@derive(Copy)
+priv struct Finder {
+    points: [Point]
+    strands: [Strand]
+    slack: f64
+    /// 0 for exact answers.
+    tolerance: f64
+}
+
+priv fn Finder.compare(finder: Finder, one: Row, other: Row, near: Box, mut cuts: Cuts) {
+    let edges = edges_in(finder.points[one.start..one.end + 1], near)
+    if edges == 0 { return }
+    let other_edges = edges_in(finder.points[other.start..other.end + 1], near)
+    if other_edges == 0 { return }
+    while edges != 0 {
+        let i = one.start + edges.trailing_zeros()
+        edges = edges & (edges - 1)
+        let bounds = widened(box_of_segment(finder.points[i], finder.points[i + 1]), finder.slack)
+        let rest = other_edges
+        while rest != 0 {
+            let j = other.start + rest.trailing_zeros()
+            rest = rest & (rest - 1)
+            if !boxes_meet(bounds, box_of_segment(finder.points[j], finder.points[j + 1])) { continue }
+            if one.strand == other.strand && finder.are_in_row(one.strand, i, j) {
+                if i < j { finder.compare_in_row(one.strand, i, j, mut cuts) } else { finder.compare_in_row(one.strand, j, i, mut cuts) }
+                continue
+            }
+            finder.compare_edges(one.strand, i, other.strand, j, mut cuts)
+        }
+    }
+}
+
+/// One bit for each edge that may meet the box.
+@inline
+priv fn edges_in(part: [Point], near: Box) -> u64 {
+    if part.len() == RUN_EDGES + 1 { return eight_near(part, near) }
+    let found: u64 = 0
+    for i in 1..part.len() {
+        if boxes_meet(near, box_of_segment(part[i - 1], part[i])) { found = found | (1u64 << (i - 1)) }
+    }
+    found
+}
+
+/// Whether edges i and j of a strand follow each other, in either order. Not so where a line comes back to its start.
+@inline
+priv fn Finder.are_in_row(finder: Finder, strand: u64, i: u64, j: u64) -> bool {
+    if i + 1 == j || j + 1 == i { return true }
+    let whole = finder.strands[strand]
+    whole.is_ring && ((i == whole.start && j + 1 == whole.end) || (j == whole.start && i + 1 == whole.end))
+}
+
+/// Those edges of a row that go strictly left, right, up or down all the way meet only where one follows another.
+priv fn Finder.compare_with_itself(finder: Finder, row: Row, mut cuts: Cuts) {
+    let points = finder.points
+    // For each direction, one bit for each edge that does not go there.
+    let not_right: u64 = 0
+    let not_left: u64 = 0
+    let not_up: u64 = 0
+    let not_down: u64 = 0
+    let bit: u64 = 1
+    for i in row.start..row.end {
+        let a = points[i]
+        let b = points[i + 1]
+        not_right = not_right | (if b.x > a.x { 0u64 } else { bit })
+        not_left = not_left | (if b.x < a.x { 0u64 } else { bit })
+        not_up = not_up | (if b.y > a.y { 0u64 } else { bit })
+        not_down = not_down | (if b.y < a.y { 0u64 } else { bit })
+        bit = bit << 1
+    }
+    if not_right == 0 || not_left == 0 || not_up == 0 || not_down == 0 { return }
+    let count = row.end - row.start
+    for first in 0..count - 1 {
+        // The edges that go on in a direction of the first one end before the first bit set in all four.
+        let x_reach = std.num.max((not_right >> first).trailing_zeros(), (not_left >> first).trailing_zeros())
+        let y_reach = std.num.max((not_up >> first).trailing_zeros(), (not_down >> first).trailing_zeros())
+        let i = row.start + first
+        let bounds = widened(box_of_segment(points[i], points[i + 1]), finder.slack)
+        for second in first + std.num.max(std.num.max(x_reach, y_reach), 1)..count {
+            let j = row.start + second
+            if !boxes_meet(bounds, box_of_segment(points[j], points[j + 1])) { continue }
+            if finder.are_in_row(row.strand, i, j) {
+                finder.compare_in_row(row.strand, i, j, mut cuts)
+            } else {
+                finder.compare_edges(row.strand, i, row.strand, j, mut cuts)
+            }
+        }
+    }
+}
+
+/// Compare two edges that follow each other, i < j. They meet again only if the second goes straight back.
+@inline
+priv fn Finder.compare_in_row(finder: Finder, strand: u64, i: u64, j: u64, mut cuts: Cuts) {
+    // Of a ring's first and last edge, the last one comes before.
+    let first = if i + 1 == j { i } else { j }
+    let second = if i + 1 == j { j } else { i }
+    let a = finder.points[first]
+    let b = finder.points[first + 1]
+    let d = finder.points[second + 1]
+    let forward = (b.x - a.x) * (d.x - b.x) + (b.y - a.y) * (d.y - b.y)
+    if forward > 0.0 { return }
+    let turn = (b.x - a.x) * (d.y - b.y) - (b.y - a.y) * (d.x - b.x)
+    let reach = (b.x - a.x).abs() + (b.y - a.y).abs() + (d.x - b.x).abs() + (d.y - b.y).abs()
+    if turn.abs() > 2.0 * finder.slack * reach { return }
+    let is_back = orientation(a, b, d) == 0
+    if !is_back { cuts.is_risky = true }
+    if !is_back && finder.tolerance == 0.0 { return }
+    if is_back { finder.cut_at_point(strand, first + 1, mut cuts) }
+    if finder.is_on(a, b, d) {
+        finder.cut_edge(strand, second, a, mut cuts)
+        finder.cut_at_point(strand, first, mut cuts)
+    }
+    if finder.is_on(d, a, b) {
+        finder.cut_edge(strand, first, d, mut cuts)
+        finder.cut_at_point(strand, second + 1, mut cuts)
+    }
+}
+
+@inline
+priv fn Finder.compare_edges(finder: Finder, strand: u64, i: u64, other: u64, j: u64, mut cuts: Cuts) {
+    let a = finder.points[i]
+    let b = finder.points[i + 1]
+    let c = finder.points[j]
+    let d = finder.points[j + 1]
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let cdx = d.x - c.x
+    let cdy = d.y - c.y
+    // Twice the area of each triangle, with a margin for both the slack and all rounding here.
+    let c_side = abx * (c.y - a.y) - aby * (c.x - a.x)
+    let d_side = abx * (d.y - a.y) - aby * (d.x - a.x)
+    let margin = finder.slack * (abx.abs() + aby.abs())
+    if (c_side > margin && d_side > margin) || (c_side < -margin && d_side < -margin) { return }
+    let a_side = cdx * (a.y - c.y) - cdy * (a.x - c.x)
+    let b_side = cdx * (b.y - c.y) - cdy * (b.x - c.x)
+    let other_margin = finder.slack * (cdx.abs() + cdy.abs())
+    if (a_side > other_margin && b_side > other_margin) || (a_side < -other_margin && b_side < -other_margin) { return }
+    if c_side.abs() > margin && d_side.abs() > margin && a_side.abs() > other_margin && b_side.abs() > other_margin {
+        finder.cross(strand, i, other, j, mut cuts)
+        return
+    }
+    finder.compare_near(strand, i, other, j, mut cuts)
+}
+
+/// Whether a point is on a segment, or nearer than the tolerance if there is one.
+@inline
+priv fn Finder.is_on(finder: Finder, p: Point, a: Point, b: Point) -> bool {
+    on_segment(p, a, b) || (finder.tolerance > 0.0 && segment_distance(p, a, b) <= finder.tolerance)
+}
+
+/// Two edges with an end of one on the other or near it.
+priv fn Finder.compare_near(finder: Finder, strand: u64, i: u64, other: u64, j: u64, mut cuts: Cuts) {
+    let points = finder.points
+    let contact = segment_contact(points[i], points[i + 1], points[j], points[j + 1])
+    if contact == .Apart && finder.tolerance == 0.0 && cuts.is_risky { return }
+    let near = 4.0 * finder.slack
+    let touches = false
+    for end in 0u64..2 {
+        let p = points[j + end]
+        if finder.is_on(p, points[i], points[i + 1]) {
+            touches = true
+            finder.cut_edge(strand, i, p, mut cuts)
+            finder.cut_at_point(other, j + end, mut cuts)
+        } else if segment_distance(p, points[i], points[i + 1]) <= near { cuts.is_risky = true }
+        let q = points[i + end]
+        if finder.is_on(q, points[j], points[j + 1]) {
+            touches = true
+            finder.cut_edge(other, j, q, mut cuts)
+            finder.cut_at_point(strand, i + end, mut cuts)
+        } else if segment_distance(q, points[j], points[j + 1]) <= near { cuts.is_risky = true }
+    }
+    if contact == .Cross && !touches { finder.cross(strand, i, other, j, mut cuts) }
+}
+
+/// Edges that cross at less than about this angle may pass on the wrong side of a third.
+const ANGLE_MIN: f64 = 1e-6
+
+priv fn Finder.cross(finder: Finder, strand: u64, i: u64, other: u64, j: u64, mut cuts: Cuts) {
+    let a = finder.points[i]
+    let b = finder.points[i + 1]
+    let c = finder.points[j]
+    let d = finder.points[j + 1]
+    let p = crossing_point(a, b, c, d)
+    let turn = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x)
+    let lengths = ((b.x - a.x).abs() + (b.y - a.y).abs()) * ((d.x - c.x).abs() + (d.y - c.y).abs())
+    let gap = lesser(lesser(steps_between(p, a), steps_between(p, b)), lesser(steps_between(p, c), steps_between(p, d)))
+    if !(turn.abs() > ANGLE_MIN * lengths) || !(gap > GAP_SLACKS_MIN * finder.slack) { cuts.is_risky = true }
+    cuts.is_rounded = true
+    finder.cut_edge(strand, i, p, mut cuts)
+    finder.cut_edge(other, j, p, mut cuts)
+}
+
+@inline
+priv fn steps_between(a: Point, b: Point) -> f64 { (a.x - b.x).abs() + (a.y - b.y).abs() }
+
+/// Cut edge `i` at a point on it, which may be an end.
+priv fn Finder.cut_edge(finder: Finder, strand: u64, i: u64, p: Point, mut cuts: Cuts) {
+    let a = finder.points[i]
+    if p == a {
+        finder.cut_at_point(strand, i, mut cuts)
+        return
+    }
+    if p == finder.points[i + 1] {
+        finder.cut_at_point(strand, i + 1, mut cuts)
+        return
+    }
+    cuts.is_new = true
+    cuts.inside.push(EdgeCut { edge: i, along: steps_between(p, a), point: p })
+}
+
+@inline
+priv fn Finder.cut_at_point(finder: Finder, strand: u64, i: u64, mut cuts: Cuts) {
+    let whole = finder.strands[strand]
+    // A ring's last point is its first one.
+    let at = if whole.is_ring && i == whole.end { whole.start } else { i }
+    if whole.is_ring || (at != whole.start && at != whole.end) { cuts.is_new = true }
+    cuts.set(at)
+}
+
+/// Points, none nearer to another than a tolerance.
+pub struct Spots {
+    points: Vec<Point>
+    slots: Vec<u64>
+    tolerance: f64
+}
+
+pub fn Spots.new(tolerance: f64) -> Spots {
+    Spots { points: [], slots: Vec.filled<u64>(64, NO_ENTRY), tolerance: tolerance }
+}
+
+/// The point that is there already within the tolerance, or else this one, which is there from now on.
+pub fn Spots.spot(mut spots: Spots, p: Point) -> Point {
+    // Cells four tolerances wide: what is near is in the cell of a corner of the box around p.
+    let width = 4.0 * spots.tolerance
+    let own = cell_of(p, width)
+    for corner in 0u64..4 {
+        let x = p.x + (if corner % 2 == 0 { -spots.tolerance } else { spots.tolerance })
+        let y = p.y + (if corner / 2 == 0 { -spots.tolerance } else { spots.tolerance })
+        let cell = cell_of(Point { x: x, y: y }, width)
+        // Only the first of the corners in one cell looks there.
+        if corner % 2 == 1 && cell.0 == cell_of(Point { x: p.x - spots.tolerance, y: y }, width).0 { continue }
+        if corner / 2 == 1 && cell.1 == cell_of(Point { x: x, y: p.y - spots.tolerance }, width).1 { continue }
+        let slot = spots.slot_of(cell)
+        while spots.slots[slot] != NO_ENTRY {
+            let q = spots.points[spots.slots[slot]]
+            if (q.x - p.x).abs() <= spots.tolerance && (q.y - p.y).abs() <= spots.tolerance { return q }
+            slot = (slot + 1) % spots.slots.len()
+        }
+    }
+    if 2 * spots.points.len() >= spots.slots.len() {
+        spots.slots = Vec.filled<u64>(4 * spots.slots.len(), NO_ENTRY)
+        for i in 0..spots.points.len() { spots.place(cell_of(spots.points[i], width), i) }
+    }
+    spots.points.push(p)
+    spots.place(own, spots.points.len() - 1)
+    p
+}
+
+priv fn Spots.place(mut spots: Spots, cell: (f64, f64), number: u64) {
+    let slot = spots.slot_of(cell)
+    while spots.slots[slot] != NO_ENTRY { slot = (slot + 1) % spots.slots.len() }
+    spots.slots[slot] = number
+}
+
+@inline
+priv fn cell_of(p: Point, width: f64) -> (f64, f64) { ((p.x / width).floor() + 0.0, (p.y / width).floor() + 0.0) }
+
+@inline
+priv fn Spots.slot_of(spots: Spots, cell: (f64, f64)) -> u64 { mixed_bits(cell.0, cell.1) % spots.slots.len() }
+
+/// The same strands with near points made one.
+pub fn Strands.gathered(strands: Strands, mut spots: Spots) -> Strands {
+    let gathered = Strands.new()
+    let part: Vec<Point> = []
+    for strand in strands.list {
+        part.clear()
+        for p in strands.points[strand.start..strand.end + 1] { part.push(spots.spot(p)) }
+        gathered.add(part, strand.is_ring, strand.weight)
+    }
+    gathered
+}
+
+/// Make crossings that are nearly the same point one.
+priv fn Finder.move_to_spots(finder: Finder, mut cuts: Cuts, mut spots: Spots) {
+    let moved: Vec<EdgeCut> = []
+    std.mem.swap(mut moved, mut cuts.inside)
+    for cut in moved {
+        let p = spots.spot(cut.point)
+        // The point at the end of an edge starts the next one, but for the last of a ring.
+        if p == finder.points[cut.edge] {
+            cuts.set(cut.edge)
+        } else if p == finder.points[cut.edge + 1] {
+            let strand = finder.strand_of(cut.edge)
+            finder.cut_at_point(strand, cut.edge + 1, mut cuts)
+        } else {
+            cuts.inside.push(EdgeCut { edge: cut.edge, along: steps_between(p, finder.points[cut.edge]), point: p })
+        }
+    }
+}
+
+/// The strand that point `i` is on.
+priv fn Finder.strand_of(finder: Finder, i: u64) -> u64 {
+    let low: u64 = 0
+    let high = finder.strands.len()
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if finder.strands[middle].start <= i { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// A piece of a strand between two nodes. Between them are the points lo..hi of the strand, or for a piece past
+/// the start of a ring, lo..end and then start..hi.
+@derive(Copy)
+pub struct Piece {
+    pub from: u64
+    pub to: u64
+    pub strand: u64
+    pub lo: u64
+    pub hi: u64
+    pub is_past_start: bool
+    pub weight: Weight
+}
+
+/// Strands cut into pieces. Rings without a node are not among the pieces.
+pub struct Network {
+    pub nodes: Vec<Point>
+    pub list: Vec<Piece>
+    pub whole_rings: Vec<u64>
+}
+
+/// Numbers for points, the same for equal ones.
+priv struct NodeNumbers {
+    slots: Vec<u64>
+    mask: u64
+}
+
+/// Adding zero makes -0 into 0.
+@inline
+priv fn mixed_bits(x: f64, y: f64) -> u64 {
+    let mixed = (x + 0.0).to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y + 0.0).to_bits().wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    (mixed ^ (mixed >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 32
+}
+
+priv fn NodeNumbers.new(count: u64) -> NodeNumbers {
+    let size: u64 = 16
+    while size < 2 * count { size *= 2 }
+    NodeNumbers { slots: Vec.filled<u64>(size, NO_ENTRY), mask: size - 1 }
+}
+
+priv fn NodeNumbers.number(mut numbers: NodeNumbers, mut nodes: Vec<Point>, p: Point) -> u64 {
+    let slot = mixed_bits(p.x, p.y) & numbers.mask
+    while true {
+        let found = numbers.slots[slot]
+        if found == NO_ENTRY { break }
+        if nodes[found] == p { return found }
+        slot = (slot + 1) & numbers.mask
+    }
+    numbers.slots[slot] = nodes.len()
+    nodes.push(p)
+    nodes.len() - 1
+}
+
+/// A node on a strand: at point `edge`, or on the edge after it.
+@derive(Copy)
+priv struct Stop {
+    node: u64
+    edge: u64
+    is_inside: bool
+}
+
+pub fn cut_strands(strands: Strands, cuts: Cuts) -> Network {
+    let count = cuts.inside.len()
+    for word in cuts.at_points { count += word.popcount() }
+    let network = Network { nodes: Vec.with_capacity<Point>(count), list: Vec.with_capacity<Piece>(count), whole_rings: [] }
+    let numbers = NodeNumbers.new(count)
+    let inside: u64 = 0
+    for number in 0..strands.list.len() {
+        let strand = strands.list[number]
+        let first: Option<Stop> = .None
+        let last = Stop { node: 0, edge: 0, is_inside: false }
+        let end = if strand.is_ring { strand.end } else { strand.end + 1 }
+        let at = strand.start
+        while true {
+            // The next node is on the edge that the last one is on or at, or at a point after it.
+            let stop = last
+            let next = next_set(cuts.at_points, at, end)
+            if inside < cuts.inside.len() && cuts.inside[inside].edge < next && cuts.inside[inside].edge < strand.end {
+                let cut = cuts.inside[inside]
+                stop = Stop { node: numbers.number(mut network.nodes, cut.point), edge: cut.edge, is_inside: true }
+                inside += 1
+            } else {
+                if next == end { break }
+                stop = Stop { node: numbers.number(mut network.nodes, strands.points[next]), edge: next, is_inside: false }
+                at = next + 1
+            }
+            if first is .Some(_) {
+                add_piece(mut network, number, strand.weight, last, stop, false)
+            } else {
+                first = .Some(stop)
+            }
+            last = stop
+        }
+        if first is .Some(stop) {
+            if strand.is_ring { add_piece(mut network, number, strand.weight, last, stop, true) }
+        } else {
+            network.whole_rings.push(number)
+        }
+    }
+    network
+}
+
+@inline
+priv fn add_piece(mut network: Network, strand: u64, weight: Weight, last: Stop, stop: Stop, is_past_start: bool) {
+    let hi = if stop.is_inside { stop.edge + 1 } else { stop.edge }
+    network.list.push(Piece {
+        from: last.node, to: stop.node, strand: strand, lo: last.edge + 1, hi: hi, is_past_start: is_past_start, weight: weight
+    })
+}
+
+/// The first bit set in start..end, or `end`.
+@inline
+priv fn next_set(bits: [u64], start: u64, end: u64) -> u64 {
+    if start >= end { return end }
+    let word = start / 64
+    let rest = bits[word] & (~0u64 << (start % 64))
+    while rest == 0 {
+        word += 1
+        if word * 64 >= end { return end }
+        rest = bits[word]
+    }
+    std.num.min(word * 64 + rest.trailing_zeros(), end)
+}
+
+/// How many points a piece has between its nodes.
+@inline
+pub fn inner_count(strands: Strands, piece: Piece) -> u64 {
+    if !piece.is_past_start { return piece.hi - piece.lo }
+    let strand = strands.list[piece.strand]
+    strand.end - piece.lo + piece.hi - strand.start
+}
+
+/// Point `i` of those.
+@inline
+pub fn inner_point(strands: Strands, piece: Piece, i: u64) -> Point {
+    if !piece.is_past_start { return strands.points[piece.lo + i] }
+    let strand = strands.list[piece.strand]
+    let before = strand.end - piece.lo
+    strands.points[if i < before { piece.lo + i } else { strand.start + i - before }]
+}
+
+/// Append all points of a piece but the last, from its start or backwards from its end.
+pub fn append_piece(strands: Strands, network: Network, number: u64, backwards: bool, mut points: Vec<Point>) {
+    let piece = network.list[number]
+    if backwards {
+        points.push(network.nodes[piece.to])
+        let count = inner_count(strands, piece)
+        for i in 0..count { points.push(inner_point(strands, piece, count - 1 - i)) }
+        return
+    }
+    points.push(network.nodes[piece.from])
+    if piece.is_past_start {
+        let strand = strands.list[piece.strand]
+        append_points(mut points, strands.points[piece.lo..strand.end])
+        append_points(mut points, strands.points[strand.start..piece.hi])
+    } else {
+        append_points(mut points, strands.points[piece.lo..piece.hi])
+    }
+}

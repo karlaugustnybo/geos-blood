@@ -300,3 +300,49 @@ priv fn write_ends(nearest: geometry.Nearest, mut ends: [f64]) {
     ends[2] = q.x
     ends[3] = q.y
 }
+
+/// Results of any size go back through this: C copies them before it returns.
+priv extern service Taker {
+    fn give(
+        to: u64, dots: [geometry.Point], line_points: [geometry.Point], lines: [u64],
+        area_points: [geometry.Point], rings: [u64], polygons: [u64]
+    ) = "geos_give"
+}
+
+/// Give the result of an overlay to `to`. Answers 0 for a trap, 1 when done, 2 if rounding could not be settled, and
+/// 3 if a polygon is not valid.
+@export("geos_overlay")
+pub fn overlay(
+    a_line_points: [geometry.Point], a_line_rings: [u64], a_line_polygons: [u64], a_line_boxes: [geometry.Box], a_line_items: [u64],
+    a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64],
+    b_line_points: [geometry.Point], b_line_rings: [u64], b_line_polygons: [u64], b_line_boxes: [geometry.Box], b_line_items: [u64],
+    b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64],
+    operation: u64, to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    let none = geometry.BOX_ALL
+    let outcome = geometry.overlay(
+        geometry.Area.new(a_line_points, a_line_rings, a_line_polygons, none, a_line_boxes, a_line_items)
+        geometry.Area.new(a_area_points, a_area_rings, a_area_polygons, none, a_area_boxes, a_area_items)
+        geometry.Area.new(b_line_points, b_line_rings, b_line_polygons, none, b_line_boxes, b_line_items)
+        geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, none, b_area_boxes, b_area_items)
+        match operation {
+            0 => geometry.Operation.Intersection
+            1 => geometry.Operation.Union
+            2 => geometry.Operation.Difference
+            _ => geometry.Operation.Either
+        }
+        mut parts
+    )
+    match outcome {
+        .Unsettled => return 2
+        .NotValid => return 3
+        .Done => {}
+    }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+priv fn give_parts(to: u64, parts: geometry.Parts) needs { Taker } {
+    Taker.give(to, parts.dots, parts.line_points, parts.lines, parts.areas.points, parts.areas.rings, parts.areas.polygons)
+}

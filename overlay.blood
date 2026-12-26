@@ -1,0 +1,626 @@
+// The plane graph of two geometries, and what an overlay takes of it.
+namespace geometry
+
+/// How many times a place is inside each of the two geometries: more than once where parts of one overlap.
+@derive(Copy, Eq)
+pub struct Depth {
+    pub a: i32
+    pub b: i32
+}
+
+/// A half-edge is a piece as seen from one end: twice its number, and one more if from where it ends.
+@derive(Copy)
+priv struct Spoke {
+    half: u64
+    /// The next point on it.
+    target: Point
+}
+
+pub struct Graph {
+    pub network: Network
+    /// The half-edges at node n, counterclockwise from the x axis, are spokes[fans[n]..fan_ends[n]].
+    fans: Vec<u64>
+    fan_ends: Vec<u64>
+    spokes: Vec<Spoke>
+    /// Where each half-edge is in `spokes`, or NO_ENTRY if its piece fell away.
+    places: Vec<u64>
+    /// How deep the right side of each piece is, looking along it.
+    pub right: Vec<Depth>
+    /// And of each whole ring.
+    pub ring_right: Vec<Depth>
+    pub ring_is_ccw: Vec<bool>
+    /// Whether pieces still meet between their ends, or their sides do not add up.
+    pub is_broken: bool
+}
+
+@inline
+priv fn Graph.is_gone(graph: Graph, piece: u64) -> bool { graph.places[2 * piece] == NO_ENTRY }
+
+@inline
+priv fn Graph.start_of(graph: Graph, half: u64) -> u64 {
+    let piece = graph.network.list[half / 2]
+    if half % 2 == 0 { piece.from } else { piece.to }
+}
+
+@inline
+priv fn deeper(depth: Depth, by: Weight, sign: i32) -> Depth { Depth { a: depth.a + sign * by.a, b: depth.b + sign * by.b } }
+
+@inline
+pub fn Graph.left(graph: Graph, piece: u64) -> Depth { deeper(graph.right[piece], graph.network.list[piece].weight, 1) }
+
+/// The next half-edge counterclockwise around the node.
+@inline
+priv fn Graph.next_around(graph: Graph, half: u64) -> u64 {
+    let node = graph.start_of(half)
+    let place = graph.places[half] + 1
+    graph.spokes[if place == graph.fan_ends[node] { graph.fans[node] } else { place }].half
+}
+
+/// Order the pieces around each node. Pieces that are the same edge become one, and those that then have the
+/// same on both sides, and are no line, fall away.
+pub fn Graph.new(strands: Strands, move network: Network) -> Graph {
+    let pieces = network.list.len()
+    let nodes = network.nodes.len()
+    let graph = Graph {
+        network: network, fans: Vec.filled<u64>(nodes + 1, 0), fan_ends: [], spokes: []
+        places: Vec.filled<u64>(2 * pieces, NO_ENTRY)
+        right: Vec.filled<Depth>(pieces, Depth { a: 0, b: 0 }), ring_right: [], ring_is_ccw: [], is_broken: false
+    }
+    for piece in graph.network.list {
+        graph.fans[piece.from + 1] += 1
+        graph.fans[piece.to + 1] += 1
+    }
+    for node in 0..nodes { graph.fans[node + 1] += graph.fans[node] }
+    graph.fan_ends = [graph.fans[node] for node in 0..nodes]
+    graph.spokes = Vec.filled<Spoke>(2 * pieces, Spoke { half: 0, target: Point { x: 0.0, y: 0.0 } })
+    for number in 0..pieces {
+        let piece = graph.network.list[number]
+        let count = inner_count(strands, piece)
+        let first = if count == 0 { graph.network.nodes[piece.to] } else { inner_point(strands, piece, 0) }
+        let last = if count == 0 { graph.network.nodes[piece.from] } else { inner_point(strands, piece, count - 1) }
+        graph.spokes[graph.fan_ends[piece.from]] = Spoke { half: 2 * number, target: first }
+        graph.fan_ends[piece.from] += 1
+        graph.spokes[graph.fan_ends[piece.to]] = Spoke { half: 2 * number + 1, target: last }
+        graph.fan_ends[piece.to] += 1
+    }
+    let is_double = Vec.filled<bool>(pieces, false)
+    for node in 0..nodes {
+        let p = graph.network.nodes[node]
+        sort_fan(p, mut graph.spokes[graph.fans[node]..graph.fan_ends[node]])
+        graph.merge_doubles(strands, node, p, mut is_double)
+    }
+    let kept: u64 = 0
+    for node in 0..nodes {
+        let start = graph.fans[node]
+        graph.fans[node] = kept
+        for i in start..graph.fan_ends[node] {
+            let spoke = graph.spokes[i]
+            let weight = graph.network.list[spoke.half / 2].weight
+            if is_double[spoke.half / 2] || (weight.a == 0 && weight.b == 0 && weight.lines == 0) { continue }
+            graph.places[spoke.half] = kept
+            graph.spokes[kept] = spoke
+            kept += 1
+        }
+        graph.fan_ends[node] = kept
+    }
+    graph
+}
+
+const FAN_SHORT_MAX: u64 = 12
+
+priv fn sort_fan(p: Point, mut fan: [Spoke]) {
+    if fan.len() > FAN_SHORT_MAX {
+        let sorted = [spoke for spoke in fan]
+        sorted.sort_by({ (a: Spoke, b: Spoke) -> Ordering =>
+            if ray_before(p, a.target, b.target) { .Less } else if ray_before(p, b.target, a.target) { .Greater } else { .Equal }
+        })
+        for i in 0..fan.len() { fan[i] = sorted[i] }
+        return
+    }
+    for i in 1..fan.len() {
+        let spoke = fan[i]
+        let at = i
+        while at > 0 && ray_before(p, spoke.target, fan[at - 1].target) {
+            fan[at] = fan[at - 1]
+            at -= 1
+        }
+        fan[at] = spoke
+    }
+}
+
+/// Add up the weights of pieces that go the same way from a node to the same other one.
+priv fn Graph.merge_doubles(mut graph: Graph, strands: Strands, node: u64, p: Point, mut is_double: Vec<bool>) {
+    let first = graph.fans[node]
+    for i in graph.fans[node] + 1..graph.fan_ends[node] {
+        let spoke = graph.spokes[i]
+        let kept = graph.spokes[first]
+        if ray_before(p, kept.target, spoke.target) {
+            first = i
+            continue
+        }
+        let piece = graph.network.list[spoke.half / 2]
+        let kept_piece = graph.network.list[kept.half / 2]
+        if spoke.target != kept.target || inner_count(strands, piece) != 0 || inner_count(strands, kept_piece) != 0 {
+            graph.is_broken = true
+            continue
+        }
+        // Both ends have these pieces, and one of them is enough. The one with the lowest number is kept.
+        if node > graph.start_of(spoke.half ^ 1) { continue }
+        let (low, high) = if kept.half < spoke.half { (kept.half, spoke.half) } else { (spoke.half, kept.half) }
+        let sign: i32 = if low % 2 == high % 2 { 1 } else { -1 }
+        let more = graph.network.list[high / 2].weight
+        let weight = graph.network.list[low / 2].weight
+        graph.network.list[low / 2].weight = Weight {
+            a: weight.a + sign * more.a, b: weight.b + sign * more.b, lines: weight.lines | more.lines
+        }
+        is_double[high / 2] = true
+        if low == spoke.half { first = i }
+    }
+}
+
+/// The place of a connected part that is farthest left, and lowest of those: outside is on its left.
+@derive(Copy)
+priv struct Corner {
+    p: Point
+    /// The piece, or NO_ENTRY for a node, and the number of the point on it, or of the node.
+    piece: u64
+    at: u64
+}
+
+/// Work out how deep the sides of all pieces and rings are.
+pub fn Graph.find_depths(mut graph: Graph, strands: Strands, index: StrandIndex) {
+    let nodes = graph.network.nodes.len()
+    let pieces = graph.network.list.len()
+    let is_known = Vec.filled<bool>(pieces, false)
+    let is_reached = Vec.filled<bool>(nodes, false)
+    let part_of = Vec.filled<u64>(strands.list.len(), NO_ENTRY)
+    let found: Vec<u64> = []
+    let part_ends: Vec<u64> = []
+    let corners: Vec<Corner> = []
+    // Half-edges to go on from, whose right side is known.
+    let waiting: Vec<u64> = []
+    for seed in 0..nodes {
+        if is_reached[seed] || graph.fans[seed] == graph.fan_ends[seed] { continue }
+        let corner = Corner { p: graph.network.nodes[seed], piece: NO_ENTRY, at: seed }
+        waiting.push(graph.spokes[graph.fans[seed]].half)
+        while waiting.len() > 0 {
+            let start = waiting[waiting.len() - 1]
+            waiting.truncate(waiting.len() - 1)
+            let node = graph.start_of(start)
+            if is_reached[node] { continue }
+            is_reached[node] = true
+            let p = graph.network.nodes[node]
+            if is_lower_left(p, corner.p) { corner = Corner { p: p, piece: NO_ENTRY, at: node } }
+            let start_piece = graph.network.list[start / 2]
+            let depth = graph.right[start / 2]
+            if start % 2 == 1 { depth = deeper(depth, start_piece.weight, 1) }
+            let half = start
+            for _ in graph.fans[node]..graph.fan_ends[node] {
+                let number = half / 2
+                let weight = graph.network.list[number].weight
+                let after = deeper(depth, weight, if half % 2 == 0 { 1 } else { -1 })
+                let right = if half % 2 == 0 { depth } else { after }
+                if is_known[number] {
+                    if graph.right[number] != right { graph.is_broken = true }
+                } else {
+                    is_known[number] = true
+                    graph.right[number] = right
+                    found.push(number)
+                    part_of[graph.network.list[number].strand] = part_ends.len()
+                    find_corner(strands, graph.network.list[number], number, mut corner)
+                    waiting.push(half ^ 1)
+                }
+                depth = after
+                half = graph.next_around(half)
+            }
+            // Back at the first one: everything that comes to a node must leave it.
+            if depth != (if start % 2 == 0 { graph.right[start / 2] } else { graph.left(start / 2) }) { graph.is_broken = true }
+        }
+        corners.push(corner)
+        part_ends.push(found.len())
+    }
+    let ring_corners: Vec<u64> = []
+    for number in graph.network.whole_rings {
+        let strand = strands.list[number]
+        let corner = strand.start
+        for i in strand.start..strand.end { if is_lower_left(strands.points[i], strands.points[corner]) { corner = i } }
+        ring_corners.push(corner)
+        graph.ring_is_ccw.push(corner_is_ccw(strands.points, strand.start, strand.end, corner))
+        part_of[number] = part_ends.len() + ring_corners.len() - 1
+    }
+    let is_alone = corners.len() + ring_corners.len() < 2
+    let start: u64 = 0
+    for part in 0..corners.len() {
+        let end = part_ends[part]
+        let outside = Depth { a: 0, b: 0 }
+        if !is_alone { outside = depth_at(strands, index, part_of, part, corners[part].p) }
+        let taken = graph.depth_left_of(strands, corners[part])
+        if taken != outside {
+            for number in found[start..end] {
+                let right = graph.right[number]
+                graph.right[number] = Depth { a: right.a + outside.a - taken.a, b: right.b + outside.b - taken.b }
+            }
+        }
+        start = end
+    }
+    for i in 0..ring_corners.len() {
+        let outside = Depth { a: 0, b: 0 }
+        if !is_alone { outside = depth_at(strands, index, part_of, corners.len() + i, strands.points[ring_corners[i]]) }
+        let weight = strands.list[graph.network.whole_rings[i]].weight
+        graph.ring_right.push(if graph.ring_is_ccw[i] { outside } else { deeper(outside, weight, -1) })
+    }
+}
+
+/// Move the corner to a point between the ends of the piece if one is farther out.
+priv fn find_corner(strands: Strands, piece: Piece, number: u64, mut corner: Corner) {
+    let first_end = if piece.is_past_start { strands.list[piece.strand].end } else { piece.hi }
+    if piece.lo < first_end { find_corner_in(strands.points[piece.lo..first_end], number, 0, mut corner) }
+    if !piece.is_past_start { return }
+    let start = strands.list[piece.strand].start
+    find_corner_in(strands.points[start..piece.hi], number, first_end - piece.lo, mut corner)
+}
+
+priv fn find_corner_in(part: [Point], piece: u64, before: u64, mut corner: Corner) {
+    let least = corner.p.x
+    for i in 0..part.len() {
+        let p = part[i]
+        if p.x > least { continue }
+        if !is_lower_left(p, corner.p) { continue }
+        corner = Corner { p: p, piece: piece, at: before + i }
+        least = p.x
+    }
+}
+
+/// How deep the side is that is left of a corner, as `right` has it now.
+priv fn Graph.depth_left_of(graph: Graph, strands: Strands, corner: Corner) -> Depth {
+    if corner.piece != NO_ENTRY {
+        let piece = graph.network.list[corner.piece]
+        let count = inner_count(strands, piece)
+        let before = if corner.at == 0 { graph.network.nodes[piece.from] } else { inner_point(strands, piece, corner.at - 1) }
+        let after = if corner.at + 1 == count { graph.network.nodes[piece.to] } else { inner_point(strands, piece, corner.at + 1) }
+        return if orientation(before, corner.p, after) > 0 { graph.right[corner.piece] } else { graph.left(corner.piece) }
+    }
+    // Left is between the last ray that goes up or straight right and the first that goes down.
+    let first = graph.fans[corner.at]
+    for i in graph.fans[corner.at]..graph.fan_ends[corner.at] {
+        if graph.spokes[i].target.y < corner.p.y {
+            first = i
+            break
+        }
+    }
+    let half = graph.spokes[first].half
+    if half % 2 == 0 { graph.right[half / 2] } else { graph.left(half / 2) }
+}
+
+/// How deep a point is in everything but the part it belongs to.
+priv fn depth_at(strands: Strands, index: StrandIndex, part_of: [u64], own: u64, p: Point) -> Depth {
+    let depth = Depth { a: 0, b: 0 }
+    let tree = BoxTree.view_of(index.boxes, index.items)
+    let cursor = tree.cursor(Box { min_x: std.f64.NEG_INFINITY, min_y: p.y, max_x: p.x, max_y: p.y })
+    while true {
+        let leaf = tree.next(mut cursor)
+        if leaf == index.rows.len() { break }
+        let row = index.rows[leaf]
+        if part_of[row.strand] == own { continue }
+        let weight = strands.list[row.strand].weight
+        if weight.a == 0 && weight.b == 0 { continue }
+        let crossings: i32 = 0
+        let before = strands.points[row.start]
+        for next in strands.points[row.start + 1..row.end + 1] {
+            if before.y <= p.y {
+                if next.y > p.y && orientation(before, next, p) < 0 { crossings -= 1 }
+            } else if next.y <= p.y && orientation(before, next, p) > 0 { crossings += 1 }
+            before = next
+        }
+        depth = deeper(depth, weight, crossings)
+    }
+    depth
+}
+
+@derive(Copy, Eq)
+pub enum Operation { Intersection, Union, Difference, Either }
+
+@inline
+priv fn holds(operation: Operation, in_a: bool, in_b: bool) -> bool {
+    match operation {
+        .Intersection => in_a && in_b
+        .Union => in_a || in_b
+        .Difference => in_a && !in_b
+        .Either => in_a != in_b
+    }
+}
+
+@inline
+priv fn holds_at(operation: Operation, depth: Depth) -> bool { holds(operation, depth.a > 0, depth.b > 0) }
+
+/// The parts of a result. Shells run clockwise and holes counterclockwise.
+pub struct Parts {
+    pub areas: Clipped
+    pub line_points: Vec<Point>
+    pub lines: Vec<u64>
+    pub dots: Vec<Point>
+}
+
+pub fn Parts.new() -> Parts { Parts { areas: Clipped.new(), line_points: [], lines: [0], dots: [] } }
+
+@derive(Copy, Eq)
+pub enum Outcome { Done, Unsettled, NotValid }
+
+/// So often are pieces cut again before a larger tolerance is taken, and so many are tried.
+const ROUNDS_MAX: u64 = 5
+const TOLERANCES_MAX: u64 = 5
+/// The first tolerance, in slacks, and how much larger the next one is. The last is about 1e-9 of the coordinates.
+const TOLERANCE_SLACKS: f64 = 8.0
+const TOLERANCE_GROWTH: f64 = 16.0
+
+/// Cut everything where it meets, and work out the sides. `.Unsettled` if rounding keeps moving things across.
+pub fn settle(mut strands: Strands, mut graph: Graph) -> Outcome {
+    let index = StrandIndex.new(strands, 0.0)
+    let no_spots = Spots.new(0.0)
+    let cuts = find_cuts(strands, index, 0.0, mut no_spots)
+    graph = Graph.new(strands, cut_strands(strands, cuts))
+    if !cuts.is_rounded || !cuts.is_risky {
+        graph.find_depths(strands, index)
+        if !graph.is_broken { return if graph.has_negative(strands) { .NotValid } else { .Done } }
+    }
+    let tolerance = TOLERANCE_SLACKS * index.slack
+    for _ in 0..TOLERANCES_MAX {
+        for _ in 0..ROUNDS_MAX {
+            let spots = Spots.new(tolerance)
+            strands = strands.gathered(mut spots)
+            index = StrandIndex.new(strands, tolerance)
+            cuts = find_cuts(strands, index, tolerance, mut spots)
+            graph = Graph.new(strands, cut_strands(strands, cuts))
+            if !cuts.is_new {
+                graph.find_depths(strands, index)
+                if !graph.is_broken { return .Done }
+            }
+            strands = pieces_as_strands(strands, graph)
+        }
+        tolerance *= TOLERANCE_GROWTH
+    };
+    .Unsettled
+}
+
+/// Whether a place is less than outside: a ring is the wrong way round, or crosses itself.
+priv fn Graph.has_negative(graph: Graph, strands: Strands) -> bool {
+    for number in 0..graph.right.len() {
+        if graph.is_gone(number) { continue }
+        let right = graph.right[number]
+        let left = graph.left(number)
+        if right.a < 0 || right.b < 0 || left.a < 0 || left.b < 0 { return true }
+    }
+    for i in 0..graph.ring_right.len() {
+        let right = graph.ring_right[i]
+        let left = deeper(right, strands.list[graph.network.whole_rings[i]].weight, 1)
+        if right.a < 0 || right.b < 0 || left.a < 0 || left.b < 0 { return true }
+    }
+    false
+}
+
+priv fn pieces_as_strands(strands: Strands, graph: Graph) -> Strands {
+    let next = Strands { points: Vec.with_capacity<Point>(strands.points.len() + 2 * graph.network.list.len()), list: [] }
+    for number in 0..graph.network.list.len() {
+        if graph.is_gone(number) { continue }
+        let piece = graph.network.list[number]
+        let start = next.points.len()
+        append_piece(strands, graph.network, number, false, mut next.points)
+        next.points.push(graph.network.nodes[piece.to])
+        next.list.push(Strand { start: start, end: next.points.len() - 1, is_ring: false, weight: piece.weight })
+    }
+    for number in graph.network.whole_rings {
+        let ring = strands.list[number]
+        next.add(strands.points[ring.start..ring.end + 1], true, ring.weight)
+    }
+    next
+}
+
+const IN_RIGHT: u8 = 1
+const IN_LEFT: u8 = 2
+
+@inline
+priv fn sides_in(operation: Operation, right: Depth, left: Depth) -> u8 {
+    (if holds_at(operation, right) { IN_RIGHT } else { 0u8 }) | (if holds_at(operation, left) { IN_LEFT } else { 0u8 })
+}
+
+/// Take the result of an operation out of a graph. Of areas alone if `only_areas`.
+pub fn Graph.take(graph: Graph, strands: Strands, operation: Operation, only_areas: bool, mut parts: Parts) -> Outcome {
+    let sides: Vec<u8> = Vec.with_capacity<u8>(graph.right.len())
+    for number in 0..graph.right.len() {
+        sides.push(if graph.is_gone(number) { 0 } else { sides_in(operation, graph.right[number], graph.left(number)) })
+    }
+    if !graph.take_areas(strands, operation, sides, mut parts.areas) { return .Unsettled }
+    if only_areas { return .Done }
+    let is_line = graph.take_lines(strands, operation, sides, mut parts)
+    if operation != .Intersection { return .Done }
+    for node in 0..graph.network.nodes.len() {
+        let in_a = false
+        let in_b = false
+        let is_covered = false
+        for spoke in graph.spokes[graph.fans[node]..graph.fan_ends[node]] {
+            let number = spoke.half / 2
+            let weight = graph.network.list[number].weight
+            if weight.a != 0 || weight.lines & 1 != 0 { in_a = true }
+            if weight.b != 0 || weight.lines & 2 != 0 { in_b = true }
+            if sides[number] != 0 || is_line[number] { is_covered = true }
+        }
+        if in_a && in_b && !is_covered { parts.dots.push(graph.network.nodes[node]) }
+    };
+    .Done
+}
+
+priv fn Graph.take_lines(graph: Graph, strands: Strands, operation: Operation, sides: [u8], mut parts: Parts) -> Vec<bool> {
+    let is_line = Vec.filled<bool>(sides.len(), false)
+    for number in 0..sides.len() {
+        if sides[number] != 0 || graph.is_gone(number) { continue }
+        let piece = graph.network.list[number]
+        if piece.weight.lines == 0 && operation != .Intersection { continue }
+        let right = graph.right[number]
+        let left = graph.left(number)
+        let in_a = piece.weight.lines & 1 != 0 || right.a > 0 || left.a > 0
+        let in_b = piece.weight.lines & 2 != 0 || right.b > 0 || left.b > 0
+        if !holds(operation, in_a, in_b) { continue }
+        is_line[number] = true
+        append_piece(strands, graph.network, number, false, mut parts.line_points)
+        parts.line_points.push(graph.network.nodes[piece.to])
+        parts.lines.push(parts.line_points.len())
+    }
+    is_line
+}
+
+/// Follow the edges that have the result on their right side alone, and at each node the next one
+/// counterclockwise, so that a loop goes round one connected area.
+priv fn Graph.take_areas(graph: Graph, strands: Strands, operation: Operation, sides: [u8], mut result: Clipped) -> bool {
+    let tracer = Tracer {
+        points: [], shells: [], holes: [], owners: [], path: [], place_on_path: Vec.filled<u64>(graph.network.nodes.len(), NO_ENTRY)
+    }
+    let is_used = Vec.filled<bool>(sides.len(), false)
+    for number in 0..sides.len() {
+        if is_used[number] || (sides[number] != IN_RIGHT && sides[number] != IN_LEFT) { continue }
+        let start = 2 * number + (if sides[number] == IN_LEFT { 1u64 } else { 0u64 })
+        let shell = NO_ENTRY
+        let hole_first = tracer.holes.len()
+        let half = start
+        while true {
+            if is_used[half / 2] { return false }
+            is_used[half / 2] = true
+            tracer.step(strands, graph, half, mut shell)
+            // Around the node at its end, from this edge itself.
+            let turned = half ^ 1
+            let turns = graph.spokes.len()
+            while true {
+                turned = graph.next_around(turned)
+                if sides[turned / 2] == (if turned % 2 == 0 { IN_RIGHT } else { IN_LEFT }) { break }
+                if turns == 0 { return false }
+                turns -= 1
+            }
+            half = turned
+            if half == start { break }
+        }
+        tracer.close(strands, graph, 0, mut shell)
+        for hole in hole_first..tracer.holes.len() { tracer.owners[hole] = shell }
+    }
+    for i in 0..graph.network.whole_rings.len() {
+        let ring = strands.list[graph.network.whole_rings[i]]
+        let side = sides_in(operation, graph.ring_right[i], deeper(graph.ring_right[i], ring.weight, 1))
+        if side != IN_RIGHT && side != IN_LEFT { continue }
+        let start = tracer.points.len()
+        let part = strands.points[ring.start..ring.end + 1]
+        if side == IN_RIGHT {
+            append_points(mut tracer.points, part)
+        } else {
+            for i in 0..part.len() { tracer.points.push(part[part.len() - 1 - i]) }
+        }
+        let added = Loop { start: start, end: tracer.points.len() }
+        if (side == IN_RIGHT) == graph.ring_is_ccw[i] {
+            tracer.holes.push(added)
+            tracer.owners.push(NO_ENTRY)
+        } else {
+            tracer.shells.push(added)
+        }
+    }
+    tracer.write(mut result)
+}
+
+priv struct Tracer {
+    points: Vec<Point>
+    shells: Vec<Loop>
+    holes: Vec<Loop>
+    /// The shell of each hole, or NO_ENTRY if not known yet.
+    owners: Vec<u64>
+    path: Vec<u64>
+    /// Where on the path each node is, or NO_ENTRY.
+    place_on_path: Vec<u64>
+}
+
+/// Add a half-edge to the path, and close the loop that it starts from, if any.
+priv fn Tracer.step(mut tracer: Tracer, strands: Strands, graph: Graph, half: u64, mut shell: u64) {
+    let node = graph.start_of(half)
+    let place = tracer.place_on_path[node]
+    if place != NO_ENTRY { tracer.close(strands, graph, place, mut shell) }
+    tracer.place_on_path[node] = tracer.path.len()
+    tracer.path.push(half)
+}
+
+/// Write the path from `first` on as a ring, and take it off.
+priv fn Tracer.close(mut tracer: Tracer, strands: Strands, graph: Graph, first: u64, mut shell: u64) {
+    let start = tracer.points.len()
+    for i in first..tracer.path.len() {
+        let half = tracer.path[i]
+        tracer.place_on_path[graph.start_of(half)] = NO_ENTRY
+        append_piece(strands, graph.network, half / 2, half % 2 == 1, mut tracer.points)
+    }
+    tracer.path.truncate(first)
+    tracer.points.push(tracer.points[start])
+    let added = Loop { start: start, end: tracer.points.len() }
+    if ring_is_ccw(tracer.points, start, tracer.points.len() - 1) {
+        tracer.holes.push(added)
+        tracer.owners.push(NO_ENTRY)
+    } else {
+        shell = tracer.shells.len()
+        tracer.shells.push(added)
+    }
+}
+
+/// Write each shell with its holes. False if a hole is in no shell.
+priv fn Tracer.write(tracer: Tracer, mut result: Clipped) -> bool {
+    let owned: Vec<(u64, u64)> = []
+    let loose: Vec<u64> = []
+    for hole in 0..tracer.holes.len() {
+        if tracer.owners[hole] != NO_ENTRY { owned.push((tracer.owners[hole], hole)) } else { loose.push(hole) }
+    }
+    if loose.len() > 0 {
+        if tracer.shells.len() == 0 { return false }
+        if tracer.shells.len() == 1 {
+            for hole in loose { owned.push((0, hole)) }
+        } else {
+            let found: Vec<(u64, u64)> = []
+            if !find_owners(tracer.points, tracer.shells, [tracer.holes[hole] for hole in loose], mut found) { return false }
+            for pair in found { owned.push((pair.0, loose[pair.1])) }
+        }
+    }
+    if owned.len() > 1 {
+        owned.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    }
+    let at: u64 = 0
+    for shell in 0..tracer.shells.len() {
+        write_ring(tracer.points, tracer.shells[shell], mut result)
+        while at < owned.len() && owned[at].0 == shell {
+            write_ring(tracer.points, tracer.holes[owned[at].1], mut result)
+            at += 1
+        }
+        result.polygons.push(result.rings.len() - 1)
+    }
+    true
+}
+
+/// Add the lines and rings of a geometry, the second one if `is_second`.
+pub fn Strands.add_shape(mut strands: Strands, lines: Area, areas: Area, is_second: bool) {
+    let (line_first, line_end) = lines.ring_range()
+    for line in line_first..line_end {
+        strands.add(lines.points[lines.rings[line]..lines.rings[line + 1]], false, Weight { a: 0, b: 0, lines: if is_second { 2 } else { 1 } })
+    }
+    for polygon in 1..areas.polygons.len() {
+        for ring in areas.polygons[polygon - 1]..areas.polygons[polygon] {
+            let start = areas.rings[ring]
+            let end = areas.rings[ring + 1] - 1
+            let is_left = ring_is_ccw(areas.points, start, end) == (ring == areas.polygons[polygon - 1])
+            let sign: i32 = if is_left { 1 } else { -1 }
+            let weight = if is_second { Weight { a: 0, b: sign, lines: 0 } } else { Weight { a: sign, b: 0, lines: 0 } }
+            strands.add(areas.points[start..end + 1], true, weight)
+        }
+    }
+}
+
+pub fn overlay(a_lines: Area, a_areas: Area, b_lines: Area, b_areas: Area, operation: Operation, mut parts: Parts) -> Outcome {
+    let strands = Strands.new()
+    strands.points.reserve(a_lines.points.len() + a_areas.points.len() + b_lines.points.len() + b_areas.points.len())
+    strands.add_shape(a_lines, a_areas, false)
+    strands.add_shape(b_lines, b_areas, true)
+    let graph = Graph.new(strands, Network { nodes: [], list: [], whole_rings: [] })
+    let outcome = settle(mut strands, mut graph)
+    if outcome != .Done { return outcome }
+    let has_two = (a_lines.points.len() > 0 || a_areas.points.len() > 0) && (b_lines.points.len() > 0 || b_areas.points.len() > 0)
+    let only_areas = a_lines.points.len() == 0 && b_lines.points.len() == 0 && (operation != .Intersection || !has_two)
+    graph.take(strands, operation, only_areas, mut parts)
+}
