@@ -17,12 +17,13 @@ from GEOS or JTS, and it covers only part of what GEOS does.
 | `clip.blood` | clipping to an axis-aligned rectangle |
 | `library.blood` | the C functions, `geometry_*`, which take batches |
 | `include/geometry.h` | their C header, written by the compiler |
+| `c/` | a benchmark of single pairs against GEOS, with no Python on either side |
 | `python/` | the wrapper, an exact oracle, the comparison with Shapely, the benchmark |
 
 ## Build and test
 
-Needs Blood 0.0.23 and, for the Python part, [uv](https://docs.astral.sh/uv/). On Linux, Blood also needs Clang 16 or
-later and lld.
+Needs Blood 0.0.23. On Linux, Blood also needs Clang 16 or later and lld. The library itself needs no Python; the wrapper,
+the comparison with Shapely and the main benchmark do, and they run with [uv](https://docs.astral.sh/uv/).
 
     # The library is libgeometry.dylib on macOS and libgeometry.so on Linux.
     blood build geometry --emit cdylib --lto thin --emit-header include/geometry.h -o bin/libgeometry.dylib
@@ -48,10 +49,11 @@ nothing depends on the system's maths library, and the only fused operations are
 ## Use from Python
 
     import numpy as np, shapely
-    from blood_geometry import BoxTree, Collection, relate, to_shapely
+    from blood_geometry import BoxTree, Collection, relate, relate_one, to_shapely
 
     islands, cells = Collection(island_polygons), Collection(cell_polygons)  # Arrays of Shapely polygons.
     relate("intersects", islands, cells, [0, 0, 1], [5, 6, 7])               # One answer for each pair.
+    relate_one("intersects", island, cell)                                   # Two Shapely geometries, no Collection.
     islands.locate(0, np.array([[0.5, 0.5]]))                                # 0 outside, 1 boundary, 2 inside.
     parts, failed = islands.clip([0, 1], [[0, 0, 1, 1], [2, 2, 3, 3]])       # min_x, min_y, max_x, max_y.
     to_shapely(*parts)
@@ -61,8 +63,9 @@ The wrapper looks for the library in `bin/`, or where `GEOS_BLOOD_LIBRARY` says.
 the interpreter, and the library keeps nothing between calls. So several threads can read the same collection, and
 `relate`, `locate` and `validity` take a number of `threads` to divide a batch over.
 
-From C, call `geometry_index` first; the comments in `library.blood` say what each function takes. A call that traps
-returns 0 or nothing, and `blood_last_trap_code()` tells it apart.
+From C, call `geometry_index` first, or only `geometry_relate_shells` for a single pair of polygons without holes. The
+comments in `library.blood` say what each function takes. A call that traps returns 0 or nothing, and
+`blood_last_trap_code()` tells it apart.
 
 ## Input
 
@@ -132,8 +135,22 @@ makes. Another program kept one core busy at the time.
 | Index and first query, one polygon of 10,000 points or more | 1.3 to 6.2 |
 | Index and first query, one polygon of 100 points | 0.2, so slower |
 
-One small polygon at a time from Python is slower than Shapely: 13 to 21 µs against 3 µs for an index and a first query, nearly
-all of it NumPy and ctypes. A call with arrays costs about 7 µs before it does any work, so pass batches.
+The last row is a `Collection` for a single small polygon: 13 to 21 µs against 3 µs, nearly all of it NumPy and ctypes. A
+call with arrays costs about 7 µs before it does any work. So pass batches, or for a single pair use `relate_one`: about 3 µs
+at 100 points, level with preparing and asking in Shapely. A plain `shapely.intersects` of one such pair takes 0.9 µs and is
+quicker than anything that goes through ctypes.
+
+Without Python, one pair of polygons in one call (`c/bench_one_pair.c`, GEOS 3.14.1, their boxes meet):
+
+| Points | Blood | GEOS, prepared | GEOS, plain |
+| --- | --- | --- | --- |
+| 6 and 6 | 0.11 to 0.14 µs | 0.2 to 1.6 µs | 0.4 to 1.3 µs |
+| 100 and 4 to 100 | 0.3 to 0.6 µs | 0.6 to 4.6 µs | 0.5 to 3.3 µs |
+| 1,000 and 4 to 100 | 1.5 to 1.9 µs | 4.4 to 10.9 µs | 1.8 to 10.3 µs |
+| 10,000 and 4 to 100 | 17 µs | 39 to 74 µs | 14 to 77 µs |
+
+GEOS is ahead in two places: a plain question at 10,000 points where the first crossing is found early, by a fifth, and
+polygons whose boxes do not meet, because it has kept their bounds and `geometry_relate_shells` has to find them.
 
 On four threads, both libraries threaded, it is 5 to 10 times as fast as Shapely.
 

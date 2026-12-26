@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import shapely
 
-from blood_geometry import BoxTree, Collection, call, relate, to_shapely
+from blood_geometry import BoxTree, Collection, call, relate, relate_one, to_shapely
 
 THREADS = 4  # For the table of its own; everything else is on one.
 RUNS = 7
@@ -170,6 +170,8 @@ def bench_preparation(bench: Bench, rng):
         bench.compare(f"index and first query from arrays, {count:,} points", 1, blood_first, geos_first)
         bench.compare(f"index and first query from Shapely, {count:,} points", 1,
                       lambda: relate("intersects", Collection(shape), one_cell, [0], [0]), geos_first)
+        bench.compare(f"one pair in one call from Shapely, {count:,} points", 1,
+                      lambda: relate_one("intersects", shape, cell[0]), lambda: geos_first()[0])
     # In a batch, the cost of Python calls is shared.
     for count, number in ((100, 5000), (10_000, 50)):
         shapes, order = coasts(rng, number, count, 0.5), np.arange(number)

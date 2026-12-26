@@ -184,17 +184,67 @@ pub fn relate(
             if index_b { b_scratch.index(plain_b, right[i]) }
             let a = if is_indexed_here { plain_a.with_index(a_scratch.room) } else { plain_a }
             let b = if index_b { plain_b.with_index(b_scratch.room) } else { plain_b }
-            let holds = if relation == RELATION_INTERSECTS {
-                geometry.intersects(a, b)
-            } else if relation == RELATION_COVERS {
-                geometry.covers(a, b)
-            } else {
-                geometry.contains(a, b)
-            }
-            answers[i] = if holds { 1 } else { 0 }
+            answers[i] = if has_relation(relation, a, b) { 1 } else { 0 }
         }
         start = end
     }
+}
+
+@inline
+fn has_relation(relation: u64, a: geometry.Area, b: geometry.Area) -> bool {
+    if relation == RELATION_INTERSECTS { return geometry.intersects(a, b) }
+    if relation == RELATION_COVERS { return geometry.covers(a, b) }
+    geometry.contains(a, b)
+}
+
+/// Whether one polygon has `relation` to one other, in a single call that needs no `geometry_index` before it:
+/// 1 no, 2 yes. The first `split` points are the ring of the first polygon and the rest that of the second.
+/// Answers 3 if either has a hole, of which there is a sign: each ring ends where it starts, so with more than
+/// one the first point is seen again too soon. A trap answers 0, as for any call.
+@export("geometry_relate_shells")
+pub fn relate_shells(points: [geometry.Point], split: u64, relation: u64) -> u8 {
+    assert relation <= RELATION_CONTAINS
+    assert split > 0
+    assert split < points.len()
+    let rings: [u64; 3] = [0, split, points.len()]
+    // The offsets are right by now, so this is about how many points an index can number.
+    assert geometry.layout_is_valid(points, rings, [0, 1, 2], [0, 1, 2])
+    if !is_one_ring(points[0..split]) || !is_one_ring(points[split..points.len()]) { return 3 }
+    let a_bounds = geometry.bounds_of(points, rings, [0, 1])
+    let b_bounds = geometry.bounds_of(points, rings, [1, 2])
+    if !geometry.boxes_meet(a_bounds, b_bounds) { return 1 }
+    let no_boxes: Vec<geometry.Box> = []
+    let no_items: Vec<u64> = []
+    let a = geometry.Area.new(points, rings, [0, 1], a_bounds, no_boxes, no_items)
+    let b = geometry.Area.new(points, rings, [1, 2], b_bounds, no_boxes, no_items)
+    let a_room = geometry.IndexRoom.new()
+    let b_room = geometry.IndexRoom.new()
+    let index_a = a.wants_index()
+    let index_b = b.wants_index()
+    if index_a { a_room.index(points, rings, [0, 1]) }
+    if index_b { b_room.index(points, rings, [1, 2]) }
+    if has_relation(relation, if index_a { a.with_index(a_room) } else { a }, if index_b { b.with_index(b_room) } else { b }) { 2 } else { 1 }
+}
+
+/// Whether the first point does not come back before the last.
+fn is_one_ring(points: [geometry.Point]) -> bool {
+    if points.len() < 3 { return true }
+    let inner = points[1..points.len() - 1]
+    let first = points[0]
+    // Most rings do not even have its x again, and eight at a time without a way out is the quickest to tell.
+    let found: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= inner.len() {
+        let part = inner[i..i + 8]
+        let low = std.simd.f64x4.from_array([part[0].x, part[1].x, part[2].x, part[3].x])
+        let high = std.simd.f64x4.from_array([part[4].x, part[5].x, part[6].x, part[7].x])
+        let same = std.simd.f64x4.splat(first.x)
+        found = found | (low == same).bitmask().to_u64() | (high == same).bitmask().to_u64()
+        i += 8
+    }
+    let start = if found == 0 { i } else { 0 }
+    for point in inner[start..inner.len()] { if point == first { return false } }
+    true
 }
 
 /// How many boxes a tree over `count` boxes stores.

@@ -15,13 +15,15 @@ LIBRARY_PATH = os.environ.get("GEOS_BLOOD_LIBRARY") or (
     Path(__file__).parents[1] / "bin" / ("libgeometry.dylib" if sys.platform == "darwin" else "libgeometry.so"))
 LIBRARY = ctypes.CDLL(str(LIBRARY_PATH))
 LIBRARY.geometry_index.restype = ctypes.c_bool
+LIBRARY.geometry_relate_shells.restype = ctypes.c_uint8
 LIBRARY.geometry_tree_size.restype = ctypes.c_uint64
 LIBRARY.geometry_tree_query.restype = ctypes.c_uint64
 LIBRARY.blood_last_trap_msg.restype = ctypes.c_char_p
 # A slice is a pointer and a length, and everything else is a u64 too: all words that are passed alike. Plain
 # ints are taken fastest as pointers.
 for _name, _slices, _numbers in (("index", 8, 1), ("area", 5, 0), ("locate", 10, 1), ("relate", 19, 1), ("tree_size", 0, 1),
-                                 ("tree_build", 3, 0), ("tree_query", 6, 1), ("orientation", 2, 0), ("validity", 5, 0), ("clip", 16, 0)):
+                                 ("tree_build", 3, 0), ("tree_query", 6, 1), ("relate_shells", 1, 2),
+                                 ("orientation", 2, 0), ("validity", 5, 0), ("clip", 16, 0)):
     getattr(LIBRARY, f"geometry_{_name}").argtypes = [ctypes.c_void_p] * (2 * _slices + _numbers)
 
 INDEXED_EDGES_MIN = 65  # As in area.blood.
@@ -168,6 +170,27 @@ def relate(relation: str, a: Collection, b: Collection, left, right, threads: in
     _in_parts(threads, len(left), lambda start, end: call(
         "geometry_relate", a.passed, b.passed, RELATIONS[relation], left[start:end], right[start:end], answers[start:end]))
     return answers.astype(bool)
+
+
+def relate_one(relation: str, a, b) -> bool:
+    """One Shapely geometry against one other, with no Collection made. For more than a few, `relate` costs less each."""
+    if type(a) is type(b) is shapely.Polygon:
+        # Each step costs about as much as the answer. So there are few, and these two skip Shapely's Python layer.
+        pair = np.empty(2, object)
+        pair[0], pair[1] = a, b
+        first, second = shapely.lib.get_num_coordinates(pair).tolist()
+        if first == 0 or second == 0:
+            return False
+        points = shapely.lib.get_coordinates(pair, False, False, False)
+        answer = _relate_shells(_byref(_first_byte(points)), first + second, first, RELATIONS[relation])
+        if answer == 1 or answer == 2:
+            return answer == 2
+        if answer == 0:
+            raise RuntimeError(f"geometry_relate_shells trapped: {LIBRARY.blood_last_trap_msg() or b''!r}")
+    return bool(relate(relation, Collection(a), Collection(b), [0], [0])[0])  # One of them has a hole or parts.
+
+
+_relate_shells, _byref, _first_byte = LIBRARY.geometry_relate_shells, ctypes.byref, ctypes.c_char.from_buffer
 
 
 def orientation(triples: np.ndarray) -> np.ndarray:

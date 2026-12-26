@@ -18,7 +18,7 @@ from shapely import affinity
 from shapely.geometry import MultiPolygon, Polygon, box
 
 import exact
-from blood_geometry import VALIDITY, BoxTree, Collection, orientation, relate, to_shapely
+from blood_geometry import VALIDITY, BoxTree, Collection, orientation, relate, relate_one, to_shapely
 
 EXACT_SAMPLE = 40  # Pairs per batch that rational arithmetic checks whether or not anyone disagrees.
 EXACT_EDGES_MAX = 400
@@ -345,7 +345,8 @@ def check_relations(rng, report: Report, a, b, scale=""):
         settle(report, relation + " prepared" + scale, answers, getattr(shapely, relation)(prepared, b), prove, describe)
         for name, same in (("plain", relate(relation, plain, plain_others, pairs, pairs)),
                            ("half indexed", relate(relation, plain, others, pairs, pairs)),
-                           ("turned rings", relate(relation, turned, others, pairs, pairs))):
+                           ("turned rings", relate(relation, turned, others, pairs, pairs)),
+                           ("one pair a call", np.array([relate_one(relation, *pair) for pair in zip(a, b)], bool))):
             report.compared[f"{relation} {name}"] += len(pairs)
             for i in np.flatnonzero(same != answers):
                 report.fail(f"{relation} {name}", describe(i))

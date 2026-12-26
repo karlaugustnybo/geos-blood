@@ -368,3 +368,23 @@ test "a ring that is a single point has no inside, and does not trap" {
 }
 
 fn size_of_shape(a: Shape) -> f64 { geometry.size_of(a.points, a.rings, a.polygons) }
+
+test "one pair of polygons in one call" {
+    // The square from 0 to 10, and then another one.
+    let inside = square(0.0, 10.0)
+    inside.square(2.0, 3.0)
+    let touching = square(0.0, 10.0)
+    touching.square(10.0, 12.0)
+    let beyond = square(0.0, 10.0)
+    beyond.square(11.0, 12.0)
+    for relation in 0u64..3 {
+        assert geometry.library.relate_shells(inside.points, 5, relation) == 2
+        assert geometry.library.relate_shells(beyond.points, 5, relation) == 1
+        assert geometry.library.relate_shells(touching.points, 5, relation) == (if relation == 0 { 2 } else { 1 })
+        // Ten points for the first polygon are two rings, and so are they for the second.
+        inside.square(20.0, 21.0)
+        assert geometry.library.relate_shells(inside.points, 10, relation) == 3
+        assert geometry.library.relate_shells(inside.points, 5, relation) == 3
+        inside.points.truncate(10)
+    }
+}
