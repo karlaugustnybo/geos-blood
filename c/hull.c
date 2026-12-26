@@ -1,0 +1,194 @@
+// Hulls, rectangles and circles around a geometry or within it, its clearance, and a point on it.
+#include "geos.h"
+#include "heights.h"
+
+uint64_t geos_hull(const double *, size_t, Point *, size_t);
+void geos_least_rectangle(const Point *, size_t, Point *, size_t);
+void geos_least_width(const Point *, size_t, Point *, size_t);
+double geos_least_circle(const Point *, size_t, Point *, size_t);
+void geos_circle_ring(double x, double y, double radius, uint64_t quarter, double *, size_t);
+uint64_t geos_clearance(SHAPE_TYPES, Point *, size_t);
+void geos_point_inside(SHAPE_TYPES, double *, size_t);
+void geos_widest_circle(LAYER_TYPES, const Box *, size_t, double tolerance, double *, size_t);
+void geos_emptiest_circle(SHAPE_TYPES, LAYER_TYPES, const Box *, size_t, double tolerance, double *, size_t);
+
+typedef struct { Point *points; size_t count; } Corners;
+
+static size_t point_count(const Geom *g) {
+    if (!is_collection(g)) return g->count;
+    size_t count = 0;
+    for (uint32_t i = 0; i < g->parts; i++) count += point_count(g->children[i]);
+    return count;
+}
+static double *pour_points(const Geom *g, double *to) {
+    if (is_collection(g)) {
+        for (uint32_t i = 0; i < g->parts; i++) to = pour_points(g->children[i], to);
+        return to;
+    }
+    size_t count = point_count(g);
+    if (count) memcpy(to, g->xy, count * sizeof(Point));
+    return to + 2 * count;
+}
+
+/// The corners of the hull, clockwise and not closed, to be freed. NULL if Blood stopped on an error. Holes are
+/// left out for one polygon, which only matters if they are outside it, but then answers are as those of GEOS.
+static Corners corners_of(H h, const Geom *g, bool with_holes) {
+    size_t count = g->type == POLYGON && g->count && !with_holes ? g->offsets[1] : point_count(g);
+    Point *corners = room((count + 1) * sizeof *corners);
+    double *points = g->xy;
+    if (is_collection(g)) { points = room((count + 1) * sizeof(Point)); pour_points(g, points); }
+    uint64_t found = geos_hull(points, count, corners, count);
+    if (points != g->xy) free(points);
+    if (!found) { trapped(h); free(corners); return (Corners){ NULL, 0 }; }
+    return (Corners){ corners, found - 1 };
+}
+
+/// A polygon with these corners, or a line or point if there are fewer than three.
+static Geom *outline(const Point *corners, size_t count) {
+    if (!count) return empty_new(COLLECTION);
+    uint32_t closed = (uint32_t)count + 1;
+    Geom *g = count < 3 ? leaf_new(count == 1 ? POINT : LINE, (uint32_t)count, false, false) : polygon_new(1, &closed, false, false);
+    memcpy(g->xy, corners, count * sizeof *corners);
+    if (count > 2) memcpy(g->xy + 2 * count, corners, sizeof *corners);
+    return g;
+}
+
+static Geom *line_between(const Point ends[2]) {
+    Geom *g = leaf_new(LINE, 2, false, false);
+    memcpy(g->xy, ends, 2 * sizeof *ends);
+    return g;
+}
+static Geom *point_at(Point p) {
+    Geom *g = leaf_new(POINT, 1, false, false);
+    memcpy(g->xy, &p, sizeof p);
+    return g;
+}
+/// `made` as the answer for `g`, unless Blood stopped on an error.
+static Geom *answer(H h, const Geom *g, Geom *made) {
+    if (trapped(h)) { geom_free(made); return NULL; }
+    made->srid = g->srid;
+    return made;
+}
+
+API Geom *GEOSConvexHull_r(H h, const Geom *g) {
+    Corners c = corners_of(h, g, false);
+    if (!c.points) return NULL;
+    Geom *hull = answer(h, g, outline(c.points, c.count));
+    free(c.points);
+    return with_heights(hull, &g, 1, false);
+}
+
+API Geom *GEOSMinimumRotatedRectangle_r(H h, const Geom *g) {
+    if (is_empty(g)) return answer(h, g, empty_new(POLYGON));
+    Corners c = corners_of(h, g, true);
+    if (!c.points) return NULL;
+    Point rectangle[4];
+    if (c.count > 2) geos_least_rectangle(c.points, c.count, rectangle, 4);
+    Geom *made = answer(h, g, c.count > 2 ? outline(rectangle, 4) : outline(c.points, c.count));
+    free(c.points);
+    return made;
+}
+
+API Geom *GEOSMinimumWidth_r(H h, const Geom *g) {
+    if (is_empty(g)) return answer(h, g, empty_new(LINE));
+    Corners c = corners_of(h, g, false);
+    if (!c.points) return NULL;
+    Point ends[2] = { c.points[0], c.points[0] };
+    if (c.count > 2) geos_least_width(c.points, c.count, ends, 2);
+    free(c.points);
+    return answer(h, g, line_between(ends));
+}
+
+enum { CIRCLE_QUARTER = 8 };
+
+API Geom *GEOSMinimumBoundingCircle_r(H h, const Geom *g, double *radius, Geom **center) {
+    if (radius) *radius = 0;
+    if (center) *center = NULL;
+    if (is_empty(g)) {
+        if (center) *center = answer(h, g, empty_new(POINT));
+        return answer(h, g, empty_new(POLYGON));
+    }
+    Corners c = corners_of(h, g, false);
+    if (!c.points) return NULL;
+    Point middle = c.points[0];
+    double reach = c.count > 1 ? geos_least_circle(c.points, c.count, &middle, 1) : 0;
+    bool is_dot = c.count == 1;
+    free(c.points);
+    Geom *circle;
+    if (is_dot) circle = point_count(g) == 1 ? point_at(middle) : empty_new(POLYGON);
+    else {
+        uint32_t count = 4 * CIRCLE_QUARTER + 1;
+        circle = polygon_new(1, &count, false, false);
+        geos_circle_ring(middle.x, middle.y, reach, CIRCLE_QUARTER, circle->xy, count);
+    }
+    circle = answer(h, g, circle);
+    if (!circle) return NULL;
+    if (radius) *radius = reach;
+    if (center) *center = answer(h, g, point_at(middle));
+    return circle;
+}
+
+API int GEOSMinimumClearance_r(H h, const Geom *g, double *distance) {
+    Point ends[2];
+    uint64_t found = is_empty(g) ? 2 : geos_clearance(SHAPE(shape_with_dots(g)), ends, 2);
+    if (!found) { trapped(h); return 2; }
+    double dx = ends[1].x - ends[0].x, dy = ends[1].y - ends[0].y;
+    *distance = found == 2 ? INFINITY : sqrt(dx * dx + dy * dy);
+    return 0;
+}
+API Geom *GEOSMinimumClearanceLine_r(H h, const Geom *g) {
+    Point ends[2];
+    uint64_t found = is_empty(g) ? 2 : geos_clearance(SHAPE(shape_with_dots(g)), ends, 2);
+    if (!found) { trapped(h); return NULL; }
+    return answer(h, g, found == 2 ? empty_new(LINE) : line_between(ends));
+}
+
+API Geom *GEOSPointOnSurface_r(H h, const Geom *g) {
+    if (is_empty(g)) return answer(h, g, empty_new(POINT));
+    if (g->type == POINT) return geom_clone(g);
+    const Shape *shape = shape_with_dots(g);
+    Geom *point = leaf_new(POINT, 1, false, false);
+    geos_point_inside(SHAPE(shape), point->xy, 1);
+    point = answer(h, g, point);
+    return shape->dimension < 2 ? with_heights(point, &g, 1, false) : point;
+}
+
+API Geom *GEOSMaximumInscribedCircle_r(H h, const Geom *g, double tolerance) {
+    if (g->type != POLYGON && g->type != MULTIPOLYGON) {
+        fail(h, g->type == COLLECTION ? "IllegalArgumentException: Operation not supported by GeometryCollection\n"
+            : "IllegalArgumentException: Input must be a Polygon or MultiPolygon");
+        return NULL;
+    }
+    if (is_empty(g)) { fail(h, "IllegalArgumentException: Empty input is not supported"); return NULL; }
+    const Shape *shape = shape_of(g);
+    if (!shape->finite) { fail(h, "IllegalArgumentException: Input has coordinates that are not finite"); return NULL; }
+    Geom *line = leaf_new(LINE, 2, false, false);
+    geos_widest_circle(LAYER(shape->areas), &shape->box, 1, tolerance, line->xy, 2);
+    return answer(h, g, line);
+}
+
+API Geom *GEOSLargestEmptyCircle_r(H h, const Geom *g, const Geom *boundary, double tolerance) {
+    if (is_empty(g)) { fail(h, "IllegalArgumentException: Empty obstacles geometry is not supported"); return NULL; }
+    const Shape *shape = shape_with_dots(g);
+    if (!shape->finite) { fail(h, "IllegalArgumentException: Input has coordinates that are not finite"); return NULL; }
+    if (boundary && !is_empty(boundary) && dimension(boundary) < 2) {
+        fail(h, "IllegalArgumentException: Boundary must be polygonal");
+        return NULL;
+    }
+    Geom *hull = !boundary || is_empty(boundary) ? GEOSConvexHull_r(h, g) : NULL;
+    const Geom *within = hull ? hull : boundary;
+    if (!within) return NULL;
+    Geom *line;
+    if (dimension(within) < 2) {
+        Point ends[2];
+        memcpy(ends, within->xy, sizeof *ends);
+        ends[1] = ends[0];
+        line = line_between(ends);
+    } else {
+        const Shape *area = shape_of(within);
+        line = leaf_new(LINE, 2, false, false);
+        geos_emptiest_circle(SHAPE(shape), LAYER(area->areas), &area->box, 1, tolerance, line->xy, 2);
+    }
+    if (hull) geom_free(hull);
+    return answer(h, g, line);
+}

@@ -93,8 +93,8 @@ pub struct BoxTree {
     pub boxes: [Box]
     /// What the caller stored for each box of level 0.
     pub items: [u64]
-    level_starts: [u64; 13]
-    level_count: u64
+    pub level_starts: [u64; 13]
+    pub level_count: u64
 }
 
 /// How many boxes a tree over `count` items stores, its inner levels included.
@@ -379,4 +379,45 @@ pub fn BoxTree.children_that_meet(tree: BoxTree, query: Box, level: u64, parent:
         bit = bit << 1
     }
     found
+}
+
+priv struct TreeNode {
+    gap: f64
+    level: u64
+    index: u64
+}
+
+/// Look for the item nearest to a box, nearest nodes first. `distance_to` tells how far an item itself is, or a
+/// negative number to stop everything. Answers the item, or `.None` if there is none or it was stopped.
+pub fn BoxTree.nearest_item(tree: BoxTree, query: Box, distance_to: (u64) -> f64) -> Option<u64> {
+    if tree.level_count == 0 { return .None }
+    let least = std.f64.INFINITY
+    let nearest: Option<u64> = .None
+    let nodes: Vec<TreeNode> = [TreeNode { gap: 0.0, level: tree.level_count - 1, index: 0 }]
+    // The first node stands for its children, as the top level has no more than one box.
+    while nodes.len() > 0 {
+        let node = nodes[nodes.len() - 1]
+        nodes.truncate(nodes.len() - 1)
+        if node.gap >= least { continue }
+        if node.level == 0 {
+            let item = tree.items[node.index]
+            let distance = distance_to(item)
+            if distance < 0.0 { return .None }
+            if distance < least { least = distance; nearest = .Some(item) }
+            continue
+        }
+        let level = node.level - 1
+        let start = tree.level_starts[level] + node.index * FANOUT
+        let end = std.num.min(start + FANOUT, tree.level_starts[level + 1])
+        let kept = nodes.len()
+        for child in start..end {
+            let gap = std.f64.sqrt(box_gap_square(tree.boxes[child], query))
+            if gap >= least { continue }
+            // The nearest one last, for that is the next one taken.
+            nodes.push(TreeNode { gap: gap, level: level, index: child - tree.level_starts[level] })
+            let at = nodes.len() - 1
+            while at > kept && nodes[at - 1].gap < gap { nodes.swap(at - 1, at); at -= 1 }
+        }
+    }
+    nearest
 }

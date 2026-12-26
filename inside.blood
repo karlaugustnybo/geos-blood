@@ -1,0 +1,200 @@
+// Places inside a geometry: one that is surely there, and the one farthest from the border.
+namespace geometry
+
+/// A place in the interior of a geometry's parts of the highest dimension. The geometry must not be empty.
+pub fn point_inside(shape: Shape) -> Point {
+    if !shape.areas.is_empty() { return area_point_inside(shape.areas) }
+    if !shape.lines.is_empty() { return line_point_inside(shape, shape.lines) }
+    nearest_point(shape.dots, centroid(shape))
+}
+
+priv fn nearest_point(points: [Point], p: Point) -> Point {
+    let nearest = points[0]
+    let least = std.f64.INFINITY
+    for q in points {
+        let distance = distance_of(q, p)
+        if distance >= least { continue }
+        least = distance
+        nearest = q
+    }
+    nearest
+}
+
+/// The point nearest to the middle, of those that are not ends of lines if there are any.
+priv fn line_point_inside(shape: Shape, lines: Area) -> Point {
+    let middle = centroid(shape)
+    let nearest = lines.points[0]
+    let least = std.f64.INFINITY
+    let (first, end) = lines.ring_range()
+    for wants_ends in [false, true] {
+        for line in first..end {
+            let start = lines.rings[line]
+            let last = lines.rings[line + 1] - 1
+            for i in start..last + 1 {
+                if (i == start || i == last) != wants_ends { continue }
+                let distance = distance_of(lines.points[i], middle)
+                if distance >= least { continue }
+                least = distance
+                nearest = lines.points[i]
+            }
+        }
+        if least < std.f64.INFINITY { break }
+    }
+    nearest
+}
+
+/// The middle of the widest stretch of a polygon at the height of about its middle.
+priv fn area_point_inside(areas: Area) -> Point {
+    let widest = 0.0
+    let found = areas.points[areas.rings[areas.polygons[0]]]
+    let places: Vec<f64> = []
+    for polygon in 1..areas.polygons.len() {
+        let first = areas.polygons[polygon - 1]
+        let bounds = box_of_points(areas.points, areas.rings[first], areas.rings[first + 1] - 1)
+        let middle = bounds.min_y + (bounds.max_y - bounds.min_y) / 2.0
+        // Between the heights of points next to the middle, so that no point is on the way.
+        let low = bounds.min_y
+        let high = bounds.max_y
+        let points = areas.points[areas.rings[first]..areas.rings[areas.polygons[polygon]]]
+        for p in points {
+            if p.y <= middle { low = greater(low, p.y) } else { high = lesser(high, p.y) }
+        }
+        let y = low + (high - low) / 2.0
+        places.clear()
+        for ring in first..areas.polygons[polygon] {
+            for i in areas.rings[ring] + 1..areas.rings[ring + 1] {
+                let a = areas.points[i - 1]
+                let b = areas.points[i]
+                if (a.y > y) == (b.y > y) { continue }
+                places.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x))
+            }
+        }
+        places.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        let at: u64 = 1
+        while at < places.len() {
+            let width = places[at] - places[at - 1]
+            if width > widest {
+                widest = width
+                found = Point { x: places[at - 1] + width / 2.0, y: y }
+            }
+            at += 2
+        }
+    }
+    found
+}
+
+/// A square of the plane.
+@derive(Copy)
+priv struct Cell {
+    middle: Point
+    half: f64
+    /// How far the middle is from everything, if it may be the answer.
+    distance: f64
+    /// The most that any place in the square can have.
+    most: f64
+}
+
+/// Halving stops at so many cells looked at, or more if the tolerance is a small part of the whole. Where many
+/// places are equally far from the border, as in a long rectangle, looking at them all would not end.
+const CELLS_MIN: f64 = 2000.0
+const SQRT_2: f64 = 1.4142135623730951
+
+/// Where to look for the place farthest from everything.
+priv struct Farthest {
+    /// The answer is in here.
+    areas: Area
+    /// What to be far from, or `.None` for the border of the areas.
+    others: Option<Shape>
+}
+
+/// The place in `areas` farthest from their border, or from `others`, to within the tolerance; and the nearest
+/// place of those to it.
+pub fn farthest_inside(areas: Area, others: Option<Shape>, wanted_tolerance: f64) -> (Point, Point) {
+    let bounds = areas.bounds
+    let width = bounds.max_x - bounds.min_x
+    let height = bounds.max_y - bounds.min_y
+    let tolerance = if wanted_tolerance > 0.0 { wanted_tolerance } else { lesser(width, height) / 1000.0 }
+    let farthest = Farthest { areas: areas, others: others }
+    let search = Search.new()
+    let best = farthest.cell(area_point_inside(areas), 0.0, mut search)
+    // The most promising cell is always first: a heap by the most a cell can have.
+    let heap: Vec<Cell> = []
+    let half = greater(width, height) / 2.0
+    if half > 0.0 {
+        heap_push(mut heap, farthest.cell(Point { x: (bounds.min_x + bounds.max_x) / 2.0, y: (bounds.min_y + bounds.max_y) / 2.0 }, half, mut search))
+    }
+    let steps = greater(1.0, std.f64.ln(std.f64.sqrt(width * width + height * height) / tolerance))
+    let looked_max = CELLS_MIN * (1.0 + lesser(steps, 1000.0))
+    let looked: f64 = 0.0
+    while heap.len() > 0 && looked < looked_max {
+        looked += 1.0
+        let cell = heap_pop(mut heap)
+        if cell.distance > best.distance { best = cell }
+        if !(cell.most - best.distance > tolerance) { break }
+        let quarter = cell.half / 2.0
+        for corner in 0u64..4 {
+            let p = Point {
+                x: cell.middle.x + (if corner % 2 == 0 { -quarter } else { quarter })
+                y: cell.middle.y + (if corner / 2 == 0 { -quarter } else { quarter })
+            }
+            let part = farthest.cell(p, quarter, mut search)
+            if part.distance > best.distance { best = part }
+            if part.most - best.distance > tolerance { heap_push(mut heap, part) }
+        }
+    }
+    (best.middle, farthest.nearest(best.middle, mut search))
+}
+
+priv fn Farthest.nearest(farthest: Farthest, p: Point, mut search: Search) -> Point {
+    let nearest = Nearest.below(std.f64.INFINITY)
+    match farthest.others {
+        .None => { nearest = nearest_to_point(farthest.areas, false, p, 0.0) }
+        .Some(others) => {
+            if !others.areas.is_empty() && locate(others.areas, p) != .Outside { return p }
+            search.search_from_point(p, others, 0.0, true, mut nearest)
+        }
+    };
+    let (q, _) = nearest.points()
+    q
+}
+
+priv fn Farthest.cell(farthest: Farthest, p: Point, half: f64, mut search: Search) -> Cell {
+    let reach = half * SQRT_2
+    let distance = distance_of(p, farthest.nearest(p, mut search))
+    if locate(farthest.areas, p) != .Outside { return Cell { middle: p, half: half, distance: distance, most: distance + reach } }
+    let most = reach - distance
+    if farthest.others is .Some(_) {
+        let outside = nearest_to_point(farthest.areas, false, p, 0.0).distance()
+        most = if outside > reach { std.f64.NEG_INFINITY } else { distance + reach }
+    }
+    Cell { middle: p, half: half, distance: std.f64.NEG_INFINITY, most: most }
+}
+
+priv fn heap_push(mut heap: Vec<Cell>, cell: Cell) {
+    heap.push(cell)
+    let at = heap.len() - 1
+    while at > 0 {
+        let parent = (at - 1) / 2
+        if heap[parent].most >= cell.most { break }
+        heap[at] = heap[parent]
+        at = parent
+    }
+    heap[at] = cell
+}
+
+priv fn heap_pop(mut heap: Vec<Cell>) -> Cell {
+    let top = heap[0]
+    let last = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    if heap.len() == 0 { return top }
+    let at: u64 = 0
+    while 2 * at + 1 < heap.len() {
+        let child = 2 * at + 1
+        if child + 1 < heap.len() && heap[child + 1].most > heap[child].most { child += 1 }
+        if last.most >= heap[child].most { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    heap[at] = last
+    top
+}

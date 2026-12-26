@@ -284,7 +284,7 @@ priv fn point_to_edges(p: Point, edges: [Point], is_swapped: bool, mut nearest: 
 
 /// Look in a geometry for things nearer to `p` than `nearest`, but not for polygons that p is in. As with
 /// `Search.search_edges`, but there is only one tree to go down.
-priv fn Search.search_from_point(mut search: Search, p: Point, shape: Shape, enough: f64, is_swapped: bool, mut nearest: Nearest) {
+pub fn Search.search_from_point(mut search: Search, p: Point, shape: Shape, enough: f64, is_swapped: bool, mut nearest: Nearest) {
     if shape.dots_tree.level_count > 0 {
         search.search_tree(p, pieces_of(shape, 0), enough, is_swapped, mut nearest)
     } else {

@@ -391,3 +391,167 @@ pub fn not_simple(
     }
     1 + found.len()
 }
+
+/// The convex hull of the points, clockwise and not closed, in `corners`, which must have room for as many points.
+/// Answers one more than their number.
+@export("geos_hull")
+pub fn hull(points: [geometry.Point], mut corners: [geometry.Point]) -> u64 {
+    let found = geometry.convex_hull(points)
+    for i in 0..found.len() { corners[i] = found[i] }
+    1 + found.len()
+}
+
+/// The least rectangle around a hull of three or more, not closed.
+@export("geos_least_rectangle")
+pub fn least_rectangle(hull: [geometry.Point], mut corners: [geometry.Point]) {
+    let found = geometry.least_rectangle(hull)
+    for i in 0..4 { corners[i] = found[i] }
+}
+
+/// The two ends of the shortest way across a hull of three or more.
+@export("geos_least_width")
+pub fn least_width(hull: [geometry.Point], mut ends: [geometry.Point]) {
+    let (from, to) = geometry.least_width(hull)
+    ends[0] = from
+    ends[1] = to
+}
+
+/// The radius of the smallest circle around a hull, and its centre.
+@export("geos_least_circle")
+pub fn least_circle(hull: [geometry.Point], mut center: [geometry.Point]) -> f64 {
+    let circle = geometry.least_circle(hull)
+    center[0] = circle.center
+    circle.radius
+}
+
+/// Fill `ring`, which is `4 * quarter + 1` long, with a circle.
+@export("geos_circle_ring")
+pub fn circle_ring(x: f64, y: f64, radius: f64, quarter: u64, mut ring: [geometry.Point]) {
+    let found = geometry.circle_ring(geometry.Circle { center: geometry.Point { x: x, y: y }, radius: radius }, quarter)
+    for i in 0..found.len() { ring[i] = found[i] }
+}
+
+/// The places in `ends` that are nearest among those that must stay apart. Answers 1, 2 if there are none, or 0 for a trap.
+@export("geos_clearance")
+pub fn clearance(
+    dot_points: [geometry.Point], dot_rings: [u64], dot_polygons: [u64], dot_boxes: [geometry.Box], dot_items: [u64],
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box],
+    mut ends: [geometry.Point]) -> u64 {
+    match geometry.least_clearance(geometry.Shape.new(
+        dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
+        geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
+    )) {
+        .None => 2
+        .Some((from, to)) => {
+            ends[0] = from
+            ends[1] = to
+            1
+        }
+    }
+}
+
+@export("geos_point_inside")
+pub fn point_inside(
+    dot_points: [geometry.Point], dot_rings: [u64], dot_polygons: [u64], dot_boxes: [geometry.Box], dot_items: [u64],
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box],
+    mut place: [geometry.Point]) {
+    place[0] = geometry.point_inside(geometry.Shape.new(
+        dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
+        geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
+    ))
+}
+
+/// The middle of the largest circle within polygons, and where it touches their border.
+@export("geos_widest_circle")
+pub fn widest_circle(
+    points: [geometry.Point], rings: [u64], polygons: [u64], boxes: [geometry.Box], items: [u64], bounds: [geometry.Box],
+    tolerance: f64, mut ends: [geometry.Point]
+) {
+    let (center, border) = geometry.farthest_inside(geometry.Area.new(points, rings, polygons, bounds[0], boxes, items), .None, tolerance)
+    ends[0] = center
+    ends[1] = border
+}
+
+/// The same for a circle that has nothing of a geometry in it and its middle in polygons.
+@export("geos_emptiest_circle")
+pub fn emptiest_circle(
+    dot_points: [geometry.Point], dot_rings: [u64], dot_polygons: [u64], dot_boxes: [geometry.Box], dot_items: [u64],
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box],
+    points: [geometry.Point], rings: [u64], polygons: [u64], boxes: [geometry.Box], items: [u64], within: [geometry.Box],
+    tolerance: f64, mut ends: [geometry.Point]
+) {
+    let areas = geometry.Area.new(points, rings, polygons, within[0], boxes, items)
+    let (center, border) = geometry.farthest_inside(areas, .Some(geometry.Shape.new(
+        dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
+        geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
+    )), tolerance)
+    ends[0] = center
+    ends[1] = border
+}
+
+@export("geos_tree_build")
+pub fn tree_build(leaves: [geometry.Box], mut boxes: [geometry.Box], mut items: [u64]) {
+    geometry.box_tree_build(leaves, [i for i in 0..leaves.len()], mut boxes, mut items)
+}
+
+/// The items whose boxes meet the query, as many as there is room for in `found`. Answers one more than how many there are.
+@export("geos_tree_find")
+pub fn tree_find(boxes: [geometry.Box], items: [u64], query: [geometry.Box], mut found: [u64]) -> u64 {
+    let tree = geometry.BoxTree.view_of(boxes, items)
+    let cursor = tree.cursor(query[0])
+    let count: u64 = 0
+    while true {
+        let leaf = tree.next(mut cursor)
+        if leaf == items.len() { break }
+        if count < found.len() { found[count] = items[leaf] }
+        count += 1
+    }
+    1 + count
+}
+
+priv extern service Asker {
+    fn ask(to: u64, item: u64) -> f64 = "geos_ask"
+}
+
+/// One more than the item nearest to the query, by the distances that `geos_ask` tells, or 0 if there is none.
+@export("geos_tree_nearest")
+pub fn tree_nearest(boxes: [geometry.Box], items: [u64], query: [geometry.Box], to: u64) -> u64 {
+    let tree = geometry.BoxTree.view_of(boxes, items)
+    provide { std.Unsafe } { provide { Asker } {
+        match tree.nearest_item(query[0], { (item: u64) -> f64 => Asker.ask(to, item) }) {
+            .None => 0
+            .Some(item) => 1 + item
+        }
+    } }
+}
+
+/// The edges of a layer no farther than `reach` from a point, by their first points, as many as there is room for.
+@export("geos_edges_at")
+pub fn edges_at(
+    points: [geometry.Point], rings: [u64], polygons: [u64], boxes: [geometry.Box], items: [u64], bounds: [geometry.Box],
+    x: f64, y: f64, reach: f64, mut found: [u64]
+) -> u64 {
+    let layer = geometry.Area.new(points, rings, polygons, bounds[0], boxes, items)
+    let p = geometry.Point { x: x, y: y }
+    let near = geometry.Box { min_x: x - reach, min_y: y - reach, max_x: x + reach, max_y: y + reach }
+    let count: u64 = 0
+    let cursor = layer.cursor(near)
+    while layer.next(mut cursor) is .Some(run) {
+        for i in run.start..run.end {
+            if count == found.len() { return 1 + count }
+            if geometry.segment_distance(p, points[i], points[i + 1]) > reach { continue }
+            found[count] = i
+            count += 1
+        }
+    }
+    1 + count
+}

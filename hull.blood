@@ -1,0 +1,234 @@
+// The convex hull, and what is found from it alone: the smallest rectangle, circle and strip around some points.
+namespace geometry
+
+/// With fewer points it is not worth while to look for those deep inside first.
+const HULL_FILTERED_MIN: u64 = 64
+
+/// The corners of the convex hull, clockwise from the lowest (and of those the leftmost), without points on its
+/// edges. Two points if all are on one line, one if all are equal.
+pub fn convex_hull(points: [Point]) -> Vec<Point> {
+    if points.len() == 0 { return [] }
+    let sorted: Vec<Point> = []
+    if points.len() < HULL_FILTERED_MIN {
+        append_points(mut sorted, points)
+    } else {
+        keep_outer_points(points, mut sorted)
+    }
+    sorted.sort_by({ (a: Point, b: Point) -> Ordering => compare_by_x(a, b) })
+    let hull: Vec<Point> = Vec.with_capacity<Point>(64)
+    // Along the top to the right, then along the bottom back.
+    for p in sorted { hull_push(mut hull, 1, p) }
+    let top = hull.len()
+    if top > 1 {
+        for i in 1..sorted.len() { hull_push(mut hull, top, sorted[sorted.len() - 1 - i]) }
+        hull.truncate(hull.len() - 1)
+    }
+    let first: u64 = 0
+    for i in 1..hull.len() { if hull[i].y < hull[first].y || (hull[i].y == hull[first].y && hull[i].x < hull[first].x) { first = i } }
+    if first == 0 { return hull };
+    [hull[(first + i) % hull.len()] for i in 0..hull.len()]
+}
+
+@inline
+priv fn compare_by_x(a: Point, b: Point) -> Ordering {
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+}
+
+/// Add a point, and first take off those that then are no corners. The first `kept` ones stay.
+@inline
+priv fn hull_push(mut hull: Vec<Point>, kept: u64, p: Point) {
+    let count = hull.len()
+    if count > 0 && hull[count - 1] == p { return }
+    while count > kept && orientation(hull[count - 2], hull[count - 1], p) >= 0 { count -= 1 }
+    hull.truncate(count)
+    hull.push(p)
+}
+
+/// Leave out points well inside the polygon of the outermost points in eight directions.
+priv fn keep_outer_points(points: [Point], mut kept: Vec<Point>) {
+    let far = Vec.filled<Point>(8, points[0])
+    for p in points {
+        if p.x < far[0].x { far[0] = p }
+        if p.y - p.x > far[1].y - far[1].x { far[1] = p }
+        if p.y > far[2].y { far[2] = p }
+        if p.x + p.y > far[3].x + far[3].y { far[3] = p }
+        if p.x > far[4].x { far[4] = p }
+        if p.x - p.y > far[5].x - far[5].y { far[5] = p }
+        if p.y < far[6].y { far[6] = p }
+        if p.x + p.y < far[7].x + far[7].y { far[7] = p }
+    }
+    let size = greater(greater(far[4].x, -far[0].x), greater(far[2].y, -far[6].y))
+    // More than any rounding below.
+    let margin = 64.0 * std.f64.EPSILON * size * ((far[4].x - far[0].x) + (far[2].y - far[6].y))
+    for p in points {
+        let least = std.f64.INFINITY
+        for i in 0..8 {
+            let a = far[i]
+            let b = far[(i + 1) % 8]
+            if a == b { continue }
+            least = lesser(least, (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x))
+        }
+        if !(least > margin) || least == std.f64.INFINITY { kept.push(p) }
+    }
+}
+
+/// The corners of the rectangle with the least area around a hull of three or more, clockwise.
+pub fn least_rectangle(hull: [Point]) -> [Point; 4] {
+    let least = std.f64.INFINITY
+    let corners = [hull[0]; 4]
+    let count = hull.len()
+    // The corners farthest ahead, away and back, which only go forward as the edge does.
+    let ahead: u64 = 1
+    let away: u64 = 1
+    let back: u64 = 1
+    for i in 0..count {
+        let a = hull[i]
+        let b = hull[(i + 1) % count]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let square = dx * dx + dy * dy
+        ahead = hull_climb(hull, std.num.max(ahead, i + 1), dx, dy)
+        away = hull_climb(hull, std.num.max(away, ahead), dy, -dx)
+        back = hull_climb(hull, std.num.max(back, away), -dx, -dy)
+        let first = along(hull[back % count], a, dx, dy) / square
+        let last = along(hull[ahead % count], a, dx, dy) / square
+        let height = along(hull[away % count], a, dy, -dx) / square
+        let area = (last - first) * height * square
+        if !(area < least) { continue }
+        least = area
+        let start = if first == 0.0 { a } else { Point { x: a.x + first * dx, y: a.y + first * dy } }
+        let end = if last == 1.0 { b } else { Point { x: a.x + last * dx, y: a.y + last * dy } }
+        corners = [
+            start, end
+            Point { x: end.x + height * dy, y: end.y - height * dx }
+            Point { x: start.x + height * dy, y: start.y - height * dx }
+        ]
+    }
+    corners
+}
+
+@inline
+priv fn along(p: Point, from: Point, x: f64, y: f64) -> f64 { (p.x - from.x) * x + (p.y - from.y) * y }
+
+/// From corner `at`, go on around the hull for as long as that goes farther in a direction.
+priv fn hull_climb(hull: [Point], start: u64, x: f64, y: f64) -> u64 {
+    let at = start
+    for _ in 0..hull.len() {
+        let here = hull[at % hull.len()]
+        if along(hull[(at + 1) % hull.len()], here, x, y) <= 0.0 { break }
+        at += 1
+    }
+    at
+}
+
+/// The shortest way across a hull of three or more: a place on an edge, and the corner farthest from that edge.
+pub fn least_width(hull: [Point]) -> (Point, Point) {
+    let least = std.f64.INFINITY
+    let ends = (hull[0], hull[0])
+    let count = hull.len()
+    let away: u64 = 1
+    for i in 0..count {
+        let a = hull[i]
+        let b = hull[(i + 1) % count]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        away = hull_climb(hull, std.num.max(away, i + 1), dy, -dx)
+        let corner = hull[away % count]
+        let square = dx * dx + dy * dy
+        let width = along(corner, a, dy, -dx) / std.f64.sqrt(square)
+        if !(width < least) { continue }
+        least = width
+        let fraction = along(corner, a, dx, dy) / square
+        ends = (Point { x: a.x + fraction * dx, y: a.y + fraction * dy }, corner)
+    }
+    ends
+}
+
+@derive(Copy)
+pub struct Circle {
+    pub center: Point
+    pub radius: f64
+}
+
+/// The smallest circle around a hull. Its two or three points on the circle are found by going from one that is
+/// left outside to the next, so that the circle grows each time.
+pub fn least_circle(corners: [Point]) -> Circle {
+    // In an order that jumps around, for in their own order each corner would make the circle grow.
+    let count = corners.len()
+    let step = std.num.max((count.to_f64() * 0.6180339887498949).floor().to_u64(), 1)
+    while greatest_divisor(count, step) != 1 { step += 1 }
+    let hull = [corners[i * step % count] for i in 0..count]
+    let circle = Circle { center: hull[0], radius: 0.0 }
+    for i in 1..hull.len() {
+        if is_in_circle(circle, hull[i]) { continue }
+        circle = Circle { center: hull[i], radius: 0.0 }
+        for j in 0..i {
+            if is_in_circle(circle, hull[j]) { continue }
+            circle = circle_across(hull[i], hull[j])
+            for k in 0..j { if !is_in_circle(circle, hull[k]) { circle = circle_through(hull[i], hull[j], hull[k]) } }
+        }
+    }
+    circle
+}
+
+priv fn greatest_divisor(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+@inline
+priv fn is_in_circle(circle: Circle, p: Point) -> bool { distance_of(circle.center, p) <= circle.radius * (1.0 + 1e-14) }
+
+priv fn circle_across(a: Point, b: Point) -> Circle {
+    let center = Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }
+    Circle { center: center, radius: greater(distance_of(center, a), distance_of(center, b)) }
+}
+
+/// The circle through three points, or across the farthest two if they are on one line.
+pub fn circle_through(a: Point, b: Point, c: Point) -> Circle {
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let cx = c.x - a.x
+    let cy = c.y - a.y
+    let twice = 2.0 * (bx * cy - by * cx)
+    if twice == 0.0 {
+        let one = circle_across(a, b)
+        for other in [circle_across(b, c), circle_across(a, c)] { if other.radius > one.radius { one = other } }
+        return one
+    }
+    let b_square = bx * bx + by * by
+    let c_square = cx * cx + cy * cy
+    let center = Point { x: a.x + (cy * b_square - by * c_square) / twice, y: a.y + (bx * c_square - cx * b_square) / twice }
+    Circle { center: center, radius: greater(distance_of(center, a), greater(distance_of(center, b), distance_of(center, c))) }
+}
+
+/// A ring of points on a circle, clockwise from the right, with so many edges to a quarter. The same offsets are
+/// used in each quarter, so it is as wide as it is high.
+pub fn circle_ring(circle: Circle, quarter: u64) -> Vec<Point> {
+    let center = circle.center
+    let ring: Vec<Point> = Vec.with_capacity<Point>(4 * quarter + 1)
+    let offsets = [arc_offset(i, quarter, circle.radius) for i in 0..quarter]
+    for o in offsets { ring.push(Point { x: center.x + o.x, y: center.y - o.y }) }
+    for o in offsets { ring.push(Point { x: center.x - o.y, y: center.y - o.x }) }
+    for o in offsets { ring.push(Point { x: center.x - o.x, y: center.y + o.y }) }
+    for o in offsets { ring.push(Point { x: center.x + o.y, y: center.y + o.x }) }
+    let first = ring[0]
+    ring.push(first)
+    ring
+}
+
+const HALF_PI: f64 = 1.5707963267948966
+
+/// The place on a circle around 0, `i` of `quarter` parts of a quarter up from the right.
+@inline
+priv fn arc_offset(i: u64, quarter: u64, radius: f64) -> Point {
+    let angle = i.to_f64() * HALF_PI / quarter.to_f64()
+    Point { x: radius * std.f64.cos(angle), y: radius * std.f64.sin(angle) }
+}

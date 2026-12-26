@@ -1,0 +1,78 @@
+// How far points may move before a geometry stops being valid: the least distance between two different points of it,
+// or from a point to an edge it does not end.
+namespace geometry
+
+priv struct Clearance {
+    square: f64
+    from: Point
+    to: Point
+}
+
+/// The two places that are nearest, or `.None` if there are no two.
+pub fn least_clearance(shape: Shape) -> Option<(Point, Point)> {
+    let least = Clearance { square: std.f64.INFINITY, from: Point { x: 0.0, y: 0.0 }, to: Point { x: 0.0, y: 0.0 } }
+    // Neighbours first, so that afterwards only a small box around each point is looked at.
+    for i in 1..shape.dots.len() {
+        if shape.dots_tree.level_count > 0 {
+            least.note(shape.dots[shape.dots_tree.items[i - 1]], shape.dots[shape.dots_tree.items[i]])
+        } else { least.note(shape.dots[i - 1], shape.dots[i]) }
+    }
+    for layer in [shape.lines, shape.areas] {
+        let (first, end) = layer.ring_range()
+        for ring in first..end {
+            for i in layer.rings[ring] + 1..layer.rings[ring + 1] { least.note(layer.points[i - 1], layer.points[i]) }
+        }
+    }
+    least.compare_points(shape, shape.dots)
+    for layer in [shape.lines, shape.areas] {
+        let (first, end) = layer.ring_range()
+        for ring in first..end {
+            // A ring's last point is its first one.
+            let last = layer.rings[ring + 1] - (if layer.points[layer.rings[ring]] == layer.points[layer.rings[ring + 1] - 1] { 1u64 } else { 0u64 })
+            least.compare_points(shape, layer.points[layer.rings[ring]..last])
+        }
+    }
+    if least.square == std.f64.INFINITY { .None } else { .Some((least.from, least.to)) }
+}
+
+@inline
+priv fn Clearance.note(mut least: Clearance, from: Point, to: Point) {
+    let x = to.x - from.x
+    let y = to.y - from.y
+    let square = x * x + y * y
+    if square >= least.square || from == to { return }
+    least.square = square
+    least.from = from
+    least.to = to
+}
+
+priv fn Clearance.compare_points(mut least: Clearance, shape: Shape, points: [Point]) {
+    for p in points {
+        let reach = std.f64.sqrt(least.square)
+        let near = Box { min_x: p.x - reach, min_y: p.y - reach, max_x: p.x + reach, max_y: p.y + reach }
+        if shape.dots_tree.level_count > 0 {
+            let cursor = shape.dots_tree.cursor(near)
+            while true {
+                let leaf = shape.dots_tree.next(mut cursor)
+                if leaf == shape.dots.len() { break }
+                least.note(p, shape.dots[shape.dots_tree.items[leaf]])
+            }
+        } else {
+            for q in shape.dots { least.note(p, q) }
+        }
+        for layer in [shape.lines, shape.areas] {
+            let cursor = layer.cursor(near)
+            while layer.next(mut cursor) is .Some(run) {
+                for i in run.start..run.end {
+                    let a = layer.points[i]
+                    let b = layer.points[i + 1]
+                    if greater(a.x, b.x) < near.min_x || lesser(a.x, b.x) > near.max_x || greater(a.y, b.y) < near.min_y || lesser(a.y, b.y) > near.max_y { continue }
+                    // The other end of an edge at p, or of one that is a point, has been noted already.
+                    if p == a || p == b { continue }
+                    least.note(p, nearest_on_segment(p, a, b))
+                    if on_segment(p, a, b) { least.square = 0.0; least.from = p; least.to = p }
+                }
+            }
+        }
+    }
+}
