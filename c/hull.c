@@ -1,4 +1,5 @@
 // Hulls, rectangles and circles around a geometry or within it, its clearance, and a point on it.
+#include <math.h>
 #include "geos.h"
 #include "heights.h"
 #include "overlay.h"
@@ -150,12 +151,42 @@ API Geom *GEOSMinimumClearanceLine_r(H h, const Geom *g) {
     return answer(h, g, found == 2 ? empty_new(LINE) : line_between(ends));
 }
 
+/// What `area_point_inside` of inside.blood answers, for one short ring that crosses its middle height twice, as most
+/// do. False if it is anything else.
+static bool point_inside_few(const Geom *g, Point *place) {
+    // Rounded as there.
+#pragma STDC FP_CONTRACT OFF
+    enum { FEW = 24 };
+    if (g->type != POLYGON || g->parts != 1 || g->count > FEW || !is_finite(g)) return false;
+    const Point *points = (const Point *)g->xy;
+    Box box = box_of(g);
+    double middle = box.min_y + (box.max_y - box.min_y) / 2, low = box.min_y, high = box.max_y;
+    for (uint32_t i = 0; i < g->count; i++) {
+        double y = points[i].y, below = y <= middle ? y : low, above = y <= middle ? high : y;
+        low = below > low ? below : low;
+        high = above < high ? above : high;
+    }
+    double y = low + (high - low) / 2, x[2];
+    uint32_t count = 0;
+    for (uint32_t i = 1; i < g->count; i++) {
+        Point a = points[i - 1], b = points[i];
+        if ((a.y > y) == (b.y > y)) continue;
+        if (count == 2) return false;
+        x[count++] = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x);
+    }
+    if (count != 2 || x[0] == x[1]) return false;
+    double width = fabs(x[1] - x[0]);
+    *place = (Point){ (x[0] < x[1] ? x[0] : x[1]) + width / 2, y };
+    return true;
+}
+
 API Geom *GEOSPointOnSurface_r(H h, const Geom *g) {
     NO_CURVES(h, g, NULL);
     if (is_empty(g)) return answer(h, g, empty_new(POINT));
     if (g->type == POINT) return geom_clone(g);
-    const Shape *shape = shape_with_dots(g);
     Geom *point = leaf_new(POINT, 1, false, false);
+    if (point_inside_few(g, (Point *)point->xy)) return answer(h, g, point);
+    const Shape *shape = shape_with_dots(g);
     geos_point_inside(SHAPE(shape), point->xy, 1);
     point = answer(h, g, point);
     return shape->dimension < 2 ? with_heights(point, &g, 1, false) : point;

@@ -66,20 +66,70 @@ static bool say_usual(Text *t, double value, int precision) {
     return true;
 }
 
+/// Splits a number of at most 18 digits, without the zeros at its end. Answers how many there are, `length` with them.
+static int split_digits(uint64_t number, uint8_t digits[20], int *length) {
+    // Two halves at once, since each digit waits for the one before.
+    uint32_t high = (uint32_t)(number / 1000000000), low = (uint32_t)(number % 1000000000);
+    uint8_t all[18];
+    for (int i = 8; i >= 0; i--) {
+        all[i] = (uint8_t)(high % 10); high /= 10;
+        all[i + 9] = (uint8_t)(low % 10); low /= 10;
+    }
+    int first = 0, end = 18;
+    while (all[first] == 0) first++;
+    while (all[end - 1] == 0) end--;
+    memcpy(digits, all + first, (size_t)(end - first));
+    *length = 18 - first;
+    return end - first;
+}
+
+/// The same as `shortest_digits` for a size from 0.001 to 2^52 that is not a power of two: all of it is exact in 128
+/// bits. Answers 0 for others.
+static int shortest_of_usual(double size, uint8_t digits[20], int32_t *exponent) {
+    static const double sizes[] = { 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16 };
+    static const uint64_t powers[] = { 1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u, 10000000000u,
+        100000000000u, 1000000000000u, 10000000000000u, 100000000000000u, 1000000000000000u, 10000000000000000u,
+        100000000000000000u, 1000000000000000000u, 10000000000000000000u };
+    if (!(size >= 1e-3 && size < 0x1p52)) return 0;
+    uint64_t bits;
+    memcpy(&bits, &size, sizeof bits);
+    uint64_t fraction = bits & 0xfffffffffffffu;
+    if (!fraction) return 0;
+    // In units of 2^-shift, so that half the way to the next double is a whole number.
+    int shift = 1075 - (int)(bits >> 52) + 1, power = 0;
+    while (size >= sizes[power]) power++;
+    // Scaled to 17 digits before the point, which always tell doubles apart.
+    unsigned __int128 half = powers[19 - power], scaled = (unsigned __int128)(fraction | 0x10000000000000u) * powers[19 - power] * 2;
+    unsigned __int128 mask = ((unsigned __int128)1 << shift) - 1, low = scaled - half, high = scaled + half;
+    uint64_t least = (uint64_t)((low + mask) >> shift), most = (uint64_t)(high >> shift);
+    if (fraction & 1) {
+        // Halfway is read as the neighbour, whose last bit is even.
+        if (!(low & mask)) least++;
+        if (!(high & mask)) most--;
+    }
+    // Leave out as many digits as some number between those allows, then take the one nearest to the value.
+    uint64_t step = 1;
+    while (most / (step * 10) * (step * 10) >= least) step *= 10;
+    uint64_t whole = (uint64_t)(scaled >> shift), below = whole / step * step;
+    unsigned __int128 past = scaled - ((unsigned __int128)below << shift), all = (unsigned __int128)step << shift;
+    if (past * 2 == all) return 0;
+    int length, count = split_digits(past * 2 > all ? below + step : below, digits, &length);
+    *exponent = power - 3 + length - 17;
+    return count;
+}
+
 /// The shortest digits that read back as `value`, which is finite and not 0. Answers how many there are.
 static int shortest_digits(double value, uint8_t digits[20], int32_t *exponent) {
     // A whole number below 2^53 divided by 10^7 is rounded once, so if that gives the value back its digits are right.
     // No two numbers of 15 digits or fewer read as the same value, so there are no others as short.
     double size = fabs(value), whole = nearbyint(size * 1e7);
-    if (!(whole < 1e15) || whole / 1e7 != size) return (int)geos_shortest(value, digits, 20, exponent, 1);
-    uint64_t number = (uint64_t)whole;
-    uint8_t backwards[20];
-    int length = 0, zeros = 0;
-    while (number) { backwards[length++] = (uint8_t)(number % 10); number /= 10; }
-    while (backwards[zeros] == 0) zeros++;
-    for (int i = length; i > zeros; i--) digits[length - i] = backwards[i - 1];
-    *exponent = length - 8;
-    return length - zeros;
+    if (whole < 1e15 && whole / 1e7 == size) {
+        int length, count = split_digits((uint64_t)whole, digits, &length);
+        *exponent = length - 8;
+        return count;
+    }
+    int count = shortest_of_usual(size, digits, exponent);
+    return count ? count : (int)geos_shortest(value, digits, 20, exponent, 1);
 }
 
 /// As GEOS writes a trimmed number: the shortest digits, no more than `precision` of them after the point, in
