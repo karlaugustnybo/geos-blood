@@ -37,7 +37,7 @@ One thread on an Apple M1. The times include Shapely's own share, which is the s
 
 ## Build
 
-Needs Blood 0.0.23, a C compiler and, for Shapely, pkg-config and [uv](https://docs.astral.sh/uv/). On Linux, Blood also needs
+Needs Blood 0.0.24, a C compiler and, for Shapely, pkg-config and [uv](https://docs.astral.sh/uv/). On Linux, Blood also needs
 Clang 16 or later and lld.
 
     ./build.sh          # bin/libgeos_c.1.dylib, or bin/libgeos_c.so.1 on Linux
