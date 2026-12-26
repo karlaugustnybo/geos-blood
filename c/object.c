@@ -35,11 +35,15 @@ void notice(H h, const char *format, ...) {
     va_end(arguments);
 }
 
+void geos_rest(void);
+
 bool trapped(H h) {
     uint32_t code = blood_rt_last_trap_code();
     if (code == 0) return false;
     const char *message = blood_rt_last_trap_msg();
     fail(h, "AssertionFailedException: %s (trap %u)", message ? message : "", code);
+    // The code stays until the next call into Blood, and not everything that asks for it has made one.
+    geos_rest();
     return true;
 }
 

@@ -152,3 +152,151 @@ pub fn part_at(
         geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
     ), geometry.Point { x: x, y: y })
 }
+
+/// 1 if c is left of the line from a to b, -1 if right, 0 if on it.
+@export("geos_orientation")
+pub fn orientation(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i32 {
+    // Such points are nowhere, so not on a side either.
+    if !((ax - ax) + (ay - ay) + (bx - bx) + (by - by) + (cx - cx) + (cy - cy) == 0.0) { return 0 }
+    geometry.orientation(geometry.Point { x: ax, y: ay }, geometry.Point { x: bx, y: by }, geometry.Point { x: cx, y: cy })
+}
+
+@export("geos_area")
+pub fn area(
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+) -> f64 { geometry.size_of(area_points, area_rings, area_polygons) }
+
+/// The length of lines, or of the rings of polygons.
+@export("geos_length")
+pub fn length(
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+) -> f64 {
+    let sum = 0.0
+    for ring in 1..line_rings.len() { sum += geometry.length_of(line_points[line_rings[ring - 1]..line_rings[ring]]) }
+    sum
+}
+
+/// `at` gets x and y.
+@export("geos_centroid")
+pub fn centroid(
+    dot_points: [geometry.Point], dot_rings: [u64], dot_polygons: [u64], dot_boxes: [geometry.Box], dot_items: [u64],
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box],
+    mut at: [f64]
+) {
+    let p = geometry.centroid(geometry.Shape.new(
+        dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
+        geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
+    ))
+    at[0] = p.x
+    at[1] = p.y
+}
+
+/// The distance of two geometries, not empty, and their nearest points: x and y of each in `points`. Stops early
+/// when it is within `enough`, if that is not negative.
+@export("geos_distance")
+pub fn distance(
+    a_dot_points: [geometry.Point], a_dot_rings: [u64], a_dot_polygons: [u64], a_dot_boxes: [geometry.Box], a_dot_items: [u64],
+    a_line_points: [geometry.Point], a_line_rings: [u64], a_line_polygons: [u64], a_line_boxes: [geometry.Box], a_line_items: [u64],
+    a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64],
+    a_bounds: [geometry.Box],
+    b_dot_points: [geometry.Point], b_dot_rings: [u64], b_dot_polygons: [u64], b_dot_boxes: [geometry.Box], b_dot_items: [u64],
+    b_line_points: [geometry.Point], b_line_rings: [u64], b_line_polygons: [u64], b_line_boxes: [geometry.Box], b_line_items: [u64],
+    b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64],
+    b_bounds: [geometry.Box],
+    enough: f64, mut points: [f64]
+) -> f64 {
+    let a = geometry.Shape.new(
+        a_dot_points, geometry.BoxTree.view_of(a_dot_boxes, a_dot_items)
+        geometry.Area.new(a_line_points, a_line_rings, a_line_polygons, a_bounds[0], a_line_boxes, a_line_items)
+        geometry.Area.new(a_area_points, a_area_rings, a_area_polygons, a_bounds[0], a_area_boxes, a_area_items), a_bounds[0]
+    )
+    let b = geometry.Shape.new(
+        b_dot_points, geometry.BoxTree.view_of(b_dot_boxes, b_dot_items)
+        geometry.Area.new(b_line_points, b_line_rings, b_line_polygons, b_bounds[0], b_line_boxes, b_line_items)
+        geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, b_bounds[0], b_area_boxes, b_area_items), b_bounds[0]
+    )
+    let search = geometry.Search.new()
+    let nearest = geometry.nearest_of(a, b, square_enough(enough), std.f64.INFINITY, mut search)
+    write_ends(nearest, mut points)
+    nearest.distance()
+}
+
+/// The discrete Hausdorff distance, with each edge cut in so many pieces.
+@export("geos_hausdorff")
+pub fn hausdorff(
+    a_dot_points: [geometry.Point], a_dot_rings: [u64], a_dot_polygons: [u64], a_dot_boxes: [geometry.Box], a_dot_items: [u64],
+    a_line_points: [geometry.Point], a_line_rings: [u64], a_line_polygons: [u64], a_line_boxes: [geometry.Box], a_line_items: [u64],
+    a_area_points: [geometry.Point], a_area_rings: [u64], a_area_polygons: [u64], a_area_boxes: [geometry.Box], a_area_items: [u64],
+    a_bounds: [geometry.Box],
+    b_dot_points: [geometry.Point], b_dot_rings: [u64], b_dot_polygons: [u64], b_dot_boxes: [geometry.Box], b_dot_items: [u64],
+    b_line_points: [geometry.Point], b_line_rings: [u64], b_line_polygons: [u64], b_line_boxes: [geometry.Box], b_line_items: [u64],
+    b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64],
+    b_bounds: [geometry.Box],
+    pieces: u64
+) -> f64 {
+    let a = geometry.Shape.new(
+        a_dot_points, geometry.BoxTree.view_of(a_dot_boxes, a_dot_items)
+        geometry.Area.new(a_line_points, a_line_rings, a_line_polygons, a_bounds[0], a_line_boxes, a_line_items)
+        geometry.Area.new(a_area_points, a_area_rings, a_area_polygons, a_bounds[0], a_area_boxes, a_area_items), a_bounds[0]
+    )
+    let b = geometry.Shape.new(
+        b_dot_points, geometry.BoxTree.view_of(b_dot_boxes, b_dot_items)
+        geometry.Area.new(b_line_points, b_line_rings, b_line_polygons, b_bounds[0], b_line_boxes, b_line_items)
+        geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, b_bounds[0], b_area_boxes, b_area_items), b_bounds[0]
+    )
+    let search = geometry.Search.new()
+    let farthest = geometry.farthest_square(a, b, pieces, 0.0, mut search)
+    std.f64.sqrt(geometry.farthest_square(b, a, pieces, farthest, mut search))
+}
+
+@export("geos_frechet")
+pub fn frechet(a: [geometry.Point], b: [geometry.Point]) -> f64 { std.f64.sqrt(geometry.frechet_square(a, b)) }
+
+@export("geos_project")
+pub fn project(
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    x: f64, y: f64
+) -> f64 {
+    geometry.project(geometry.Area.new(line_points, line_rings, line_polygons, geometry.BOX_ALL, line_boxes, line_items), geometry.Point { x: x, y: y })
+}
+
+/// The point after which the place is, and in `fraction` how far on to the next one.
+@export("geos_interpolate")
+pub fn interpolate(
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    along: f64, mut fraction: [f64]
+) -> u64 {
+    let place = geometry.interpolate(geometry.Area.new(line_points, line_rings, line_polygons, geometry.BOX_ALL, line_boxes, line_items), along)
+    fraction[0] = place.fraction
+    place.at
+}
+
+/// Does nothing, which clears the trap that the last call stopped on.
+@export("geos_rest")
+pub fn rest() {}
+
+/// The distance from a layer to a point, as `geos_distance`.
+@export("geos_distance_to_point")
+pub fn distance_to_point(
+    points: [geometry.Point], rings: [u64], polygons: [u64], boxes: [geometry.Box], items: [u64], bounds: [geometry.Box],
+    is_areas: u32, x: f64, y: f64, enough: f64, mut ends: [f64]
+) -> f64 {
+    let layer = geometry.Area.new(points, rings, polygons, bounds[0], boxes, items)
+    let nearest = geometry.nearest_to_point(layer, is_areas != 0, geometry.Point { x: x, y: y }, square_enough(enough))
+    write_ends(nearest, mut ends)
+    nearest.distance()
+}
+
+/// The square of a distance, and a little less, so that rounding cannot let something farther pass.
+priv fn square_enough(enough: f64) -> f64 { if enough > 0.0 { enough * enough * (1.0 - 1e-14) } else { 0.0 } }
+
+priv fn write_ends(nearest: geometry.Nearest, mut ends: [f64]) {
+    let (p, q) = nearest.points()
+    ends[0] = p.x
+    ends[1] = p.y
+    ends[2] = q.x
+    ends[3] = q.y
+}

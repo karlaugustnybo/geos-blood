@@ -1,0 +1,108 @@
+// Length and centroid. The area is in area.blood.
+namespace geometry
+
+@inline(always)
+pub fn distance_of(a: Point, b: Point) -> f64 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    std.f64.sqrt(x * x + y * y)
+}
+
+/// The length of a line through some points.
+pub fn length_of(points: [Point]) -> f64 {
+    if points.len() < 2 { return 0.0 }
+    let sums = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 5 <= points.len() {
+        let five = points[i..i + 5]
+        let x = std.simd.f64x4.from_array([five[1].x - five[0].x, five[2].x - five[1].x, five[3].x - five[2].x, five[4].x - five[3].x])
+        let y = std.simd.f64x4.from_array([five[1].y - five[0].y, five[2].y - five[1].y, five[3].y - five[2].y, five[4].y - five[3].y])
+        sums = sums + std.simd.f64x4.sqrt(x * x + y * y)
+        i += 4
+    }
+    let four = sums.to_array()
+    let length = (four[0] + four[1]) + (four[2] + four[3])
+    while i + 1 < points.len() {
+        length += distance_of(points[i], points[i + 1])
+        i += 1
+    }
+    length
+}
+
+/// Points weighted by something, relative to a point near them, so that no digits are lost far from the origin.
+priv struct Balance {
+    base: Point
+    weight: f64
+    x: f64
+    y: f64
+}
+
+priv fn Balance.at(base: Point) -> Balance { Balance { base: base, weight: 0.0, x: 0.0, y: 0.0 } }
+priv fn Balance.point(balance: Balance) -> Point {
+    Point { x: balance.base.x + balance.x / balance.weight, y: balance.base.y + balance.y / balance.weight }
+}
+
+priv fn Balance.add_line(mut balance: Balance, line: [Point]) {
+    for i in 1..line.len() {
+        let length = distance_of(line[i - 1], line[i])
+        balance.weight += length
+        balance.x += length * 0.5 * ((line[i - 1].x - balance.base.x) + (line[i].x - balance.base.x))
+        balance.y += length * 0.5 * ((line[i - 1].y - balance.base.y) + (line[i].y - balance.base.y))
+    }
+}
+
+/// Add a ring, whatever its direction, or take it away.
+priv fn Balance.add_ring(mut balance: Balance, ring: [Point], is_hole: bool) {
+    let twice = 0.0
+    let x = 0.0
+    let y = 0.0
+    let before_x = ring[0].x - balance.base.x
+    let before_y = ring[0].y - balance.base.y
+    for i in 1..ring.len() {
+        let next_x = ring[i].x - balance.base.x
+        let next_y = ring[i].y - balance.base.y
+        let part = before_x * next_y - next_x * before_y
+        twice += part
+        x += part * (before_x + next_x)
+        y += part * (before_y + next_y)
+        before_x = next_x
+        before_y = next_y
+    }
+    let sign = if (twice < 0.0) != is_hole { -1.0 } else { 1.0 }
+    balance.weight += sign * twice
+    balance.x += sign * x / 3.0
+    balance.y += sign * y / 3.0
+}
+
+/// The centroid of the parts of the highest dimension that have a size. The geometry must not be empty.
+pub fn centroid(shape: Shape) -> Point {
+    if !shape.areas.is_empty() {
+        let areas = shape.areas
+        let balance = Balance.at(areas.points[areas.rings[areas.polygons[0]]])
+        for polygon in 1..areas.polygons.len() {
+            for ring in areas.polygons[polygon - 1]..areas.polygons[polygon] {
+                balance.add_ring(areas.points[areas.rings[ring]..areas.rings[ring + 1]], ring != areas.polygons[polygon - 1])
+            }
+        }
+        if balance.weight != 0.0 { return balance.point() }
+    }
+    if !shape.areas.is_empty() || !shape.lines.is_empty() {
+        let first = if shape.areas.is_empty() { shape.lines } else { shape.areas }
+        let balance = Balance.at(first.points[first.rings[first.polygons[0]]])
+        for layer in [shape.lines, shape.areas] {
+            if layer.is_empty() { continue }
+            for ring in layer.polygons[0]..layer.polygons[layer.polygons.len() - 1] {
+                balance.add_line(layer.points[layer.rings[ring]..layer.rings[ring + 1]])
+            }
+        }
+        if balance.weight != 0.0 { return balance.point() }
+    }
+    if shape.dots.len() == 0 { return shape.areas.points[shape.areas.rings[shape.areas.polygons[0]]] }
+    let balance = Balance.at(shape.dots[0])
+    for p in shape.dots {
+        balance.weight += 1.0
+        balance.x += p.x - balance.base.x
+        balance.y += p.y - balance.base.y
+    }
+    balance.point()
+}

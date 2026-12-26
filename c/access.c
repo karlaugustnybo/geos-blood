@@ -324,7 +324,7 @@ API char GEOSisClosed_r(H h, const Geom *g) {
         return g->parts > 0;
     }
     if (g->type != LINE && g->type != RING) { fail(h, ILLEGAL "Argument is not a Curve, MultiLineString, or MultiCurve"); return 2; }
-    return g->count > 0 && ends_meet(g);
+    return g->count ? ends_meet(g) : g->type == RING;
 }
 
 API int GEOSGeom_getExtent_r(H h, const Geom *g, double *min_x, double *min_y, double *max_x, double *max_y) {

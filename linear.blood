@@ -1,0 +1,49 @@
+// Places along a line, by their distance from its start. Of several lines, each goes on where the last one ends.
+namespace geometry
+
+/// How far along the lines the place nearest to `p` is, the first one if there are several.
+pub fn project(lines: Area, p: Point) -> f64 {
+    let nearest = std.f64.INFINITY
+    let along = 0.0
+    let passed = 0.0
+    for ring in 1..lines.rings.len() {
+        for i in lines.rings[ring - 1] + 1..lines.rings[ring] {
+            let a = lines.points[i - 1]
+            let b = lines.points[i]
+            let length = distance_of(a, b)
+            let distance = segment_distance(p, a, b)
+            if distance < nearest {
+                nearest = distance
+                along = passed + nearest_fraction(p, a, b) * length
+            }
+            passed += length
+        }
+    }
+    along
+}
+
+/// A place along lines: `fraction` of the way from point `at` to the next one.
+@derive(Copy)
+pub struct Place {
+    pub at: u64
+    pub fraction: f64
+}
+
+/// The place that far along the lines, or from their end if `along` is negative, but not past either end.
+pub fn interpolate(lines: Area, along: f64) -> Place {
+    let left = along
+    if along < 0.0 {
+        for ring in 1..lines.rings.len() { left += length_of(lines.points[lines.rings[ring - 1]..lines.rings[ring]]) }
+    }
+    if !(left > 0.0) { return Place { at: 0, fraction: 0.0 } }
+    for ring in 1..lines.rings.len() {
+        for i in lines.rings[ring - 1] + 1..lines.rings[ring] {
+            let length = distance_of(lines.points[i - 1], lines.points[i])
+            if left < length { return Place { at: i - 1, fraction: left / length } }
+            left -= length
+        }
+        // The end of one line rather than the start of the next.
+        if left == 0.0 { return Place { at: lines.rings[ring] - 1, fraction: 0.0 } }
+    }
+    Place { at: lines.points.len() - 1, fraction: 0.0 }
+}

@@ -1,0 +1,502 @@
+// The least distance between two geometries, and where it is; and the Hausdorff and Fréchet distances.
+//
+// Boundaries, lines and points are pieces of a few edges in a box each. Pairs of boxes are taken nearest first
+// down both trees at once, and left as soon as they are farther apart than two pieces already found. Segments
+// that do not cross are nearest at an end of one of them, so between two pieces only the distances from points
+// to segments count.
+namespace geometry
+
+/// The nearest two things found so far: a point of one geometry and a segment of the other.
+@derive(Copy)
+pub struct Nearest {
+    /// The square of their distance.
+    pub square: f64
+    point: Point
+    start: Point
+    end: Point
+    /// Whether the point is of the second geometry.
+    is_swapped: bool
+}
+
+/// Nothing yet, and only something nearer than a square distance is of interest.
+pub fn Nearest.below(square: f64) -> Nearest {
+    let none = Point { x: 0.0, y: 0.0 }
+    Nearest { square: square, point: none, start: none, end: none, is_swapped: false }
+}
+
+/// Where along the segment ab, from 0 to 1, it is nearest to `p`.
+@inline
+priv fn nearest_fraction(p: Point, a: Point, b: Point) -> f64 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let square = x * x + y * y
+    if square == 0.0 { return 0.0 }
+    lesser(greater(((p.x - a.x) * x + (p.y - a.y) * y) / square, 0.0), 1.0)
+}
+
+pub fn nearest_on_segment(p: Point, a: Point, b: Point) -> Point {
+    let fraction = nearest_fraction(p, a, b)
+    // The ends come out as they are.
+    if fraction == 0.0 { return a }
+    if fraction == 1.0 { return b }
+    Point { x: a.x + fraction * (b.x - a.x), y: a.y + fraction * (b.y - a.y) }
+}
+
+pub fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    let fraction = nearest_fraction(p, a, b)
+    if fraction == 0.0 { return distance_of(p, a) }
+    if fraction == 1.0 { return distance_of(p, b) }
+    // From the line through it. This has fewer roundings than going by the nearest point.
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let square = x * x + y * y;
+    ((a.y - p.y) * x - (a.x - p.x) * y).abs() / square * std.f64.sqrt(square)
+}
+
+pub fn Nearest.distance(nearest: Nearest) -> f64 { segment_distance(nearest.point, nearest.start, nearest.end) }
+
+/// The two points: of the first geometry and of the second.
+pub fn Nearest.points(nearest: Nearest) -> (Point, Point) {
+    let on_segment = nearest_on_segment(nearest.point, nearest.start, nearest.end)
+    if nearest.is_swapped { (on_segment, nearest.point) } else { (nearest.point, on_segment) }
+}
+
+@inline(always)
+pub fn box_gap_square(a: Box, b: Box) -> f64 {
+    let x = greater(greater(a.min_x - b.max_x, b.min_x - a.max_x), 0.0)
+    let y = greater(greater(a.min_y - b.max_y, b.min_y - a.max_y), 0.0)
+    x * x + y * y
+}
+
+/// The points or edges of one kind in a geometry, as pieces: a point, or a few edges in a row.
+@derive(Copy)
+priv struct Pieces {
+    points: [Point]
+    /// Empty if they are few; then `Pieces.count_few` says how many there are.
+    tree: BoxTree
+    layer: Area
+    is_dots: bool
+}
+
+/// A piece, or a node of a tree over them.
+@derive(Copy)
+priv struct Node {
+    level: u64
+    index: u64
+    bounds: Box
+}
+
+/// Two nodes and the square of the distance between their boxes.
+@derive(Copy)
+priv struct NodesApart {
+    a: Node
+    b: Node
+    gap: f64
+}
+
+/// A node of one tree and the square of the distance to its box.
+@derive(Copy)
+priv struct NodeNear {
+    level: u64
+    index: u64
+    gap: f64
+}
+
+priv fn pieces_of(shape: Shape, kind: u64) -> Pieces {
+    if kind == 0 { return Pieces { points: shape.dots, tree: shape.dots_tree, layer: shape.lines, is_dots: true } }
+    let layer = if kind == 1 { shape.lines } else { shape.areas }
+    Pieces { points: layer.points, tree: layer.tree, layer: layer, is_dots: false }
+}
+
+/// The nodes to start with: the root, or else every piece.
+priv fn Pieces.first_nodes(pieces: Pieces, mut nodes: Vec<Node>) {
+    nodes.clear()
+    if pieces.tree.level_count > 0 {
+        let top = pieces.tree.level_count - 1
+        nodes.push(Node { level: top, index: 0, bounds: pieces.tree.boxes[pieces.tree.level_starts[top]] })
+        return
+    }
+    if pieces.is_dots {
+        for i in 0..pieces.points.len() { nodes.push(Node { level: 0, index: i, bounds: box_of_segment(pieces.points[i], pieces.points[i]) }) }
+        return
+    }
+    if pieces.layer.is_empty() { return }
+    let (first, last) = pieces.layer.ring_range()
+    for ring in first..last {
+        let start = pieces.layer.rings[ring]
+        let end = pieces.layer.rings[ring + 1] - 1
+        while start < end {
+            let next = std.num.min(start + RUN_EDGES, end)
+            // Its first point and the one past its last share a number.
+            nodes.push(Node { level: 0, index: (start << 32) | (next + 1), bounds: box_of_points(pieces.points, start, next) })
+            start = next
+        }
+    }
+}
+
+@inline
+priv fn Pieces.piece(pieces: Pieces, index: u64) -> [Point] {
+    if pieces.is_dots {
+        let at = if pieces.tree.level_count > 0 { pieces.tree.items[index] } else { index }
+        return pieces.points[at..at + 1]
+    }
+    if pieces.tree.level_count == 0 { return pieces.points[index >> 32..index & 0xffff_ffff] }
+    let run = pieces.layer.run(index)
+    pieces.points[run.start..run.end + 1]
+}
+
+/// Room to work in.
+pub struct Search {
+    a_nodes: Vec<Node>
+    b_nodes: Vec<Node>
+    waiting: Vec<NodesApart>
+    near: Vec<NodeNear>
+}
+
+pub fn Search.new() -> Search { Search { a_nodes: [], b_nodes: [], waiting: [], near: [] } }
+
+/// Look for things nearer than `nearest`, and stop when the square distance is no more than `enough`.
+/// What is within polygons is not looked at.
+pub fn Search.search_edges(mut search: Search, a: Shape, b: Shape, enough: f64, mut nearest: Nearest) {
+    for a_kind in 0u64..3 {
+        let a_pieces = pieces_of(a, a_kind)
+        a_pieces.first_nodes(mut search.a_nodes)
+        if search.a_nodes.len() == 0 { continue }
+        for b_kind in 0u64..3 {
+            let b_pieces = pieces_of(b, b_kind)
+            b_pieces.first_nodes(mut search.b_nodes)
+            search.waiting.clear()
+            for a_node in search.a_nodes {
+                for b_node in search.b_nodes {
+                    let gap = box_gap_square(a_node.bounds, b_node.bounds)
+                    if gap < nearest.square { search.waiting.push(NodesApart { a: a_node, b: b_node, gap: gap }) }
+                }
+            }
+            if search.waiting.len() > 1 { nearest_last(mut search.waiting, 0) }
+            while search.waiting.len() > 0 {
+                let pair = search.waiting[search.waiting.len() - 1]
+                search.waiting.truncate(search.waiting.len() - 1)
+                if pair.gap >= nearest.square { continue }
+                if pair.a.level == 0 && pair.b.level == 0 {
+                    compare_pieces(a_pieces.piece(pair.a.index), b_pieces.piece(pair.b.index), pair, mut nearest)
+                    if nearest.square <= enough { return }
+                } else {
+                    let before = search.waiting.len()
+                    open_pair(a_pieces.tree, b_pieces.tree, pair, nearest.square, mut search.waiting)
+                    nearest_last(mut search.waiting, before)
+                }
+            }
+        }
+    }
+}
+
+/// Replace a pair by those of the children of one of its nodes.
+priv fn open_pair(a_tree: BoxTree, b_tree: BoxTree, pair: NodesApart, square: f64, mut waiting: Vec<NodesApart>) {
+    let opens_a = pair.a.level > pair.b.level || (pair.a.level == pair.b.level && half_width(pair.a.bounds) >= half_width(pair.b.bounds))
+    let node = if opens_a { pair.a } else { pair.b }
+    let other = if opens_a { pair.b } else { pair.a }
+    let tree = if opens_a { a_tree } else { b_tree }
+    let level = node.level - 1
+    let first = node.index * FANOUT
+    let end = std.num.min(first + FANOUT, tree.level_starts[level + 1] - tree.level_starts[level])
+    for index in first..end {
+        let bounds = tree.boxes[tree.level_starts[level] + index]
+        let gap = box_gap_square(bounds, other.bounds)
+        if gap >= square { continue }
+        let child = Node { level: level, index: index, bounds: bounds }
+        waiting.push(if opens_a { NodesApart { a: child, b: other, gap: gap } } else { NodesApart { a: other, b: child, gap: gap } })
+    }
+}
+
+@inline
+priv fn half_width(bounds: Box) -> f64 { (bounds.max_x - bounds.min_x) + (bounds.max_y - bounds.min_y) }
+
+/// Sort waiting[first..] with the nearest pair last. They are few, and among many only the nearest one matters.
+priv fn nearest_last(mut waiting: Vec<NodesApart>, first: u64) {
+    if waiting.len() - first > 2 * FANOUT {
+        let nearest = first
+        for i in first..waiting.len() { if waiting[i].gap < waiting[nearest].gap { nearest = i } }
+        let last = waiting.len() - 1
+        let kept = waiting[last]
+        waiting[last] = waiting[nearest]
+        waiting[nearest] = kept
+        return
+    }
+    for i in first + 1..waiting.len() {
+        let moved = waiting[i]
+        let at = i
+        while at > first && waiting[at - 1].gap < moved.gap {
+            waiting[at] = waiting[at - 1]
+            at -= 1
+        }
+        waiting[at] = moved
+    }
+}
+
+priv fn compare_pieces(a: [Point], b: [Point], pair: NodesApart, mut nearest: Nearest) {
+    if pair.gap == 0.0 && a.len() > 1 && b.len() > 1 && find_crossing(a, b, mut nearest) { return }
+    points_to_edges(a, b, pair.b.bounds, false, mut nearest)
+    points_to_edges(b, a, pair.a.bounds, true, mut nearest)
+}
+
+/// If two edges cross between their ends, their distance is 0 at that point.
+priv fn find_crossing(a: [Point], b: [Point], mut nearest: Nearest) -> bool {
+    for i in 1..a.len() {
+        for j in 1..b.len() {
+            if segment_contact(a[i - 1], a[i], b[j - 1], b[j]) != .Cross { continue }
+            let at = crossing_point(a[i - 1], a[i], b[j - 1], b[j])
+            nearest = Nearest { square: 0.0, point: at, start: at, end: at, is_swapped: false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn points_to_edges(points: [Point], edges: [Point], edges_bounds: Box, is_swapped: bool, mut nearest: Nearest) {
+    for p in points {
+        if box_gap_square(box_of_segment(p, p), edges_bounds) >= nearest.square { continue }
+        point_to_edges(p, edges, is_swapped, mut nearest)
+    }
+}
+
+/// The edges between points in a row, or a point if there is only one.
+priv fn point_to_edges(p: Point, edges: [Point], is_swapped: bool, mut nearest: Nearest) {
+    if edges.len() == 1 {
+        note_nearest(p, edges[0], edges[0], is_swapped, mut nearest)
+        return
+    }
+    let i: u64 = 1
+    while i + 3 < edges.len() {
+        let squares = four_squares(p, edges[i - 1..i + 4])
+        let closer = (squares < std.simd.f64x4.splat(nearest.square)).bitmask().to_u64()
+        while closer != 0 {
+            let edge = i + closer.trailing_zeros()
+            closer = closer & (closer - 1)
+            note_nearest(p, edges[edge - 1], edges[edge], is_swapped, mut nearest)
+        }
+        i += 4
+    }
+    while i < edges.len() {
+        note_nearest(p, edges[i - 1], edges[i], is_swapped, mut nearest)
+        i += 1
+    }
+}
+
+/// Look in a geometry for things nearer to `p` than `nearest`, but not for polygons that p is in. As with
+/// `Search.search_edges`, but there is only one tree to go down.
+priv fn Search.search_from_point(mut search: Search, p: Point, shape: Shape, enough: f64, is_swapped: bool, mut nearest: Nearest) {
+    if shape.dots_tree.level_count > 0 {
+        search.search_tree(p, pieces_of(shape, 0), enough, is_swapped, mut nearest)
+    } else {
+        for dot in shape.dots { note_nearest(p, dot, dot, is_swapped, mut nearest) }
+    }
+    for kind in 1u64..3 {
+        if nearest.square <= enough { return }
+        let layer = if kind == 1 { shape.lines } else { shape.areas }
+        if layer.tree.level_count > 0 {
+            search.search_tree(p, pieces_of(shape, kind), enough, is_swapped, mut nearest)
+            continue
+        }
+        let (first, last) = layer.ring_range()
+        for ring in first..last {
+            point_to_edges(p, layer.points[layer.rings[ring]..layer.rings[ring + 1]], is_swapped, mut nearest)
+        }
+    }
+}
+
+priv fn Search.search_tree(mut search: Search, p: Point, pieces: Pieces, enough: f64, is_swapped: bool, mut nearest: Nearest) {
+    let here = box_of_segment(p, p)
+    let tree = pieces.tree
+    search.near.clear()
+    search.near.push(NodeNear { level: tree.level_count - 1, index: 0, gap: 0.0 })
+    while search.near.len() > 0 {
+        let node = search.near[search.near.len() - 1]
+        search.near.truncate(search.near.len() - 1)
+        if node.gap >= nearest.square { continue }
+        if node.level == 0 {
+            point_to_edges(p, pieces.piece(node.index), is_swapped, mut nearest)
+            if nearest.square <= enough { return }
+            continue
+        }
+        let level = node.level - 1
+        let start = tree.level_starts[level]
+        let first = node.index * FANOUT
+        let end = std.num.min(first + FANOUT, tree.level_starts[level + 1] - start)
+        let before = search.near.len()
+        for index in first..end {
+            let child = NodeNear { level: level, index: index, gap: box_gap_square(tree.boxes[start + index], here) }
+            if child.gap >= nearest.square { continue }
+            // The nearest one of them is to be last.
+            search.near.push(child)
+            let at = search.near.len() - 1
+            while at > before && search.near[at - 1].gap < child.gap {
+                search.near[at] = search.near[at - 1]
+                at -= 1
+            }
+            search.near[at] = child
+        }
+    }
+}
+
+/// The only point of a geometry that is no more than that.
+@inline
+priv fn is_lone_dot(shape: Shape) -> bool { shape.dots.len() == 1 && shape.lines.is_empty() && shape.areas.is_empty() }
+
+@inline
+priv fn note_nearest(p: Point, a: Point, b: Point, is_swapped: bool, mut nearest: Nearest) {
+    let q = nearest_on_segment(p, a, b)
+    let square = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+    if square < nearest.square { nearest = Nearest { square: square, point: p, start: a, end: b, is_swapped: is_swapped } }
+}
+
+/// The square distances from p to the four edges between five points.
+@inline(always)
+priv fn four_squares(p: Point, five: [Point]) -> simd<f64, 4> {
+    let ax = std.simd.f64x4.from_array([five[0].x, five[1].x, five[2].x, five[3].x])
+    let ay = std.simd.f64x4.from_array([five[0].y, five[1].y, five[2].y, five[3].y])
+    let x = std.simd.f64x4.from_array([five[1].x, five[2].x, five[3].x, five[4].x]) - ax
+    let y = std.simd.f64x4.from_array([five[1].y, five[2].y, five[3].y, five[4].y]) - ay
+    let px = std.simd.f64x4.splat(p.x) - ax
+    let py = std.simd.f64x4.splat(p.y) - ay
+    let zero = std.simd.f64x4.splat(0.0)
+    // An edge that is a point has 0 above and must not have 0 below.
+    let square = std.simd.f64x4.max(x * x + y * y, std.simd.f64x4.splat(1e-300))
+    let along = std.simd.f64x4.max((px * x + py * y) / square, zero)
+    let fraction = std.simd.f64x4.min(along, std.simd.f64x4.splat(1.0))
+    let dx = px - fraction * x
+    let dy = py - fraction * y
+    dx * dx + dy * dy
+}
+
+/// The nearest points of two geometries that are not empty, or something no farther apart than the square
+/// distance `enough`. `below` as in `Nearest.below`; the answer has that distance if there is nothing nearer.
+pub fn nearest_of(a: Shape, b: Shape, enough: f64, below: f64, mut search: Search) -> Nearest {
+    let nearest = Nearest.below(below)
+    if boxes_meet(a.bounds, b.bounds) {
+        if find_within(a.areas, b, false, mut nearest) { return nearest }
+        if find_within(b.areas, a, true, mut nearest) { return nearest }
+    }
+    if is_lone_dot(a) {
+        search.search_from_point(a.dots[0], b, enough, false, mut nearest)
+    } else if is_lone_dot(b) {
+        search.search_from_point(b.dots[0], a, enough, true, mut nearest)
+    } else {
+        search.search_edges(a, b, enough, mut nearest)
+    }
+    nearest
+}
+
+/// The same for a point `p`, as the second geometry, and one layer of the first. It may be in polygons.
+pub fn nearest_to_point(layer: Area, is_areas: bool, p: Point, enough: f64) -> Nearest {
+    let nearest = Nearest.below(std.f64.INFINITY)
+    if is_areas && note_within(layer, p, true, mut nearest) { return nearest }
+    if layer.tree.level_count > 0 {
+        let search = Search.new()
+        search.search_tree(p, Pieces { points: layer.points, tree: layer.tree, layer: layer, is_dots: false }, enough, true, mut nearest)
+        return nearest
+    }
+    let (first, last) = layer.ring_range()
+    for ring in first..last { point_to_edges(p, layer.points[layer.rings[ring]..layer.rings[ring + 1]], true, mut nearest) }
+    nearest
+}
+
+/// Look for a part of `shape` that starts in the polygons, for then the distance is 0. If none does, and no
+/// boundary is crossed either, then nothing of it is in them.
+priv fn find_within(areas: Area, shape: Shape, is_swapped: bool, mut nearest: Nearest) -> bool {
+    if areas.is_empty() { return false }
+    for p in shape.dots { if note_within(areas, p, is_swapped, mut nearest) { return true } }
+    for layer in [shape.lines, shape.areas] {
+        for polygon in 1..layer.polygons.len() {
+            if note_within(areas, layer.points[layer.rings[layer.polygons[polygon - 1]]], is_swapped, mut nearest) { return true }
+        }
+    }
+    false
+}
+
+priv fn note_within(areas: Area, p: Point, is_swapped: bool, mut nearest: Nearest) -> bool {
+    if !is_in_box(areas.bounds, p) || locate(areas, p) == .Outside { return false }
+    nearest = Nearest { square: 0.0, point: p, start: p, end: p, is_swapped: is_swapped }
+    true
+}
+
+/// Where two segments cross that are known to: the intersection of their lines, but never outside their boxes.
+pub fn crossing_point(a: Point, b: Point, c: Point, d: Point) -> Point {
+    let bounds = box_common(box_of_segment(a, b), box_of_segment(c, d))
+    // Relative to a point near it, so that little is lost by cancellation.
+    let middle = Point { x: 0.5 * (bounds.min_x + bounds.max_x), y: 0.5 * (bounds.min_y + bounds.max_y) }
+    let ax = a.x - middle.x
+    let ay = a.y - middle.y
+    let bx = b.x - middle.x
+    let by = b.y - middle.y
+    let cx = c.x - middle.x
+    let cy = c.y - middle.y
+    let dx = d.x - middle.x
+    let dy = d.y - middle.y
+    let first = ay - by
+    let second = bx - ax
+    let third = ax * by - bx * ay
+    let other_first = cy - dy
+    let other_second = dx - cx
+    let other_third = cx * dy - dx * cy
+    let x = second * other_third - other_second * third
+    let y = other_first * third - first * other_third
+    let weight = first * other_second - other_first * second
+    if weight != 0.0 {
+        let p = Point { x: x / weight + middle.x, y: y / weight + middle.y }
+        if is_in_box(bounds, p) { return p }
+        if p.x - p.x == 0.0 && p.y - p.y == 0.0 {
+            return Point { x: lesser(greater(p.x, bounds.min_x), bounds.max_x), y: lesser(greater(p.y, bounds.min_y), bounds.max_y) }
+        }
+    }
+    middle
+}
+
+/// The largest square distance from a point of `from` to the nearest one of `to`, if it is more than `least`.
+/// Only the vertices of `from` count, and `pieces` - 1 points between any two of them.
+pub fn farthest_square(from: Shape, to: Shape, pieces: u64, least: f64, mut search: Search) -> f64 {
+    let farthest = least
+    for p in from.dots { measure_from(p, to, mut farthest, mut search) }
+    for layer in [from.lines, from.areas] {
+        if layer.is_empty() { continue }
+        let (first, last) = layer.ring_range()
+        for ring in first..last {
+            let end = layer.rings[ring + 1]
+            for i in layer.rings[ring]..end {
+                let p = layer.points[i]
+                measure_from(p, to, mut farthest, mut search)
+                if i + 1 == end { continue }
+                let x = (layer.points[i + 1].x - p.x) / pieces.to_f64()
+                let y = (layer.points[i + 1].y - p.y) / pieces.to_f64()
+                for k in 1..pieces { measure_from(Point { x: p.x + k.to_f64() * x, y: p.y + k.to_f64() * y }, to, mut farthest, mut search) }
+            }
+        }
+    }
+    farthest
+}
+
+priv fn measure_from(p: Point, to: Shape, mut farthest: f64, mut search: Search) {
+    let nearest = Nearest.below(std.f64.INFINITY)
+    // As soon as something is within the largest distance so far, this point does not matter.
+    search.search_from_point(p, to, farthest, false, mut nearest)
+    if nearest.square > farthest { farthest = nearest.square }
+}
+
+/// The square of the discrete Fréchet distance of two lines, each given by all its points.
+pub fn frechet_square(a: [Point], b: [Point]) -> f64 {
+    // reach[j]: the least leash that gets one from the start to a[i] and the other to b[j].
+    let reach = Vec.filled<f64>(b.len(), std.f64.INFINITY)
+    for i in 0..a.len() {
+        let p = a[i]
+        let before = if i == 0 { 0.0 } else { std.f64.INFINITY }
+        let left = std.f64.INFINITY
+        for j in 0..b.len() {
+            let x = p.x - b[j].x
+            let y = p.y - b[j].y
+            let above = reach[j]
+            left = greater(lesser(lesser(above, left), before), x * x + y * y)
+            before = above
+            reach[j] = left
+        }
+    }
+    reach[b.len() - 1]
+}
