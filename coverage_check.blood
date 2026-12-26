@@ -1,0 +1,342 @@
+// Where polygons that should share whole sides, and overlap nowhere, do not. See NOTICE.
+namespace geometry
+
+/// What is known of the side after a corner.
+@derive(Copy, Eq)
+priv enum SideState {
+    Unknown
+    /// Another polygon has it on its other side.
+    Matched
+    Wrong
+}
+
+priv const SIDES_IN_RUN: u64 = 8
+
+/// All polygons of a coverage, which is a list of elements with any number of polygons.
+priv struct CoverageCheck {
+    shared: SharedSides
+    states: Vec<SideState>
+    ring_polygon: Vec<u32>
+    polygon_element: Vec<u32>
+    /// By ring, whether the inside is on the right.
+    is_right: Vec<bool>
+    /// Runs of sides of one ring, in a tree.
+    runs: Vec<CornerLine>
+    run_ring: Vec<u32>
+    run_boxes: Vec<Box>
+    run_items: Vec<u64>
+    polygon_boxes: Vec<Box>
+    polygon_items: Vec<u64>
+    /// Which polygons a ray has crossed an odd number of times, and which it has crossed at all.
+    is_odd: Vec<bool>
+    is_met: Vec<bool>
+    met: Vec<u32>
+}
+
+/// Lines along the sides that are wrong, those of the first element first, and how many lines each has: sides that
+/// overlap another polygon or are in it, that do not match its corners, or that leave a gap no wider than `gap`.
+pub fn check_coverage(points: [Point], rings: [u64], polygons: [u64], elements: [u64], gap: f64, mut parts: Parts, mut line_counts: [u64]) -> bool {
+    let check = CoverageCheck.new(points, rings, polygons, elements)
+    check.match_sides()
+    let is_known = true
+    for state in check.states { if state == .Unknown { is_known = false; break } }
+    if !is_known {
+        check.index()
+        check.find_contacts(gap)
+        check.find_covered()
+    }
+    let is_valid = true
+    for state in check.states { if state == .Wrong { is_valid = false; break } }
+    if is_valid { return true }
+    for ring in 1..check.shared.rings.len() {
+        let before = parts.lines.len()
+        check.take_wrong(ring - 1, mut parts)
+        line_counts[check.element_of(ring - 1).to_u64()] += parts.lines.len() - before
+    }
+    false
+}
+
+priv fn CoverageCheck.new(points: [Point], rings: [u64], polygons: [u64], elements: [u64]) -> CoverageCheck {
+    let shared = SharedSides.new(points, rings)
+    let ring_polygon: Vec<u32> = []
+    let polygon_element: Vec<u32> = []
+    for element in 1..elements.len() {
+        for _ in elements[element - 1]..elements[element] { polygon_element.push(element.to_u32() - 1) }
+    }
+    let is_right: Vec<bool> = []
+    for polygon in 1..polygons.len() {
+        for ring in polygons[polygon - 1]..polygons[polygon] {
+            ring_polygon.push(polygon.to_u32() - 1)
+            let is_shell = ring == polygons[polygon - 1]
+            is_right.push(is_shell != ring_is_ccw(points, rings[ring], rings[ring + 1] - 1))
+        }
+    }
+    let count = shared.corners.len()
+    CoverageCheck {
+        shared: shared, states: Vec.filled<SideState>(count, .Unknown), ring_polygon: ring_polygon, polygon_element: polygon_element
+        is_right: is_right, runs: [], run_ring: [], run_boxes: [], run_items: [], polygon_boxes: [], polygon_items: []
+        is_odd: Vec.filled<bool>(polygons.len(), false), is_met: Vec.filled<bool>(polygons.len(), false), met: []
+    }
+}
+
+@inline
+priv fn CoverageCheck.element_of(check: CoverageCheck, ring: u64) -> u32 {
+    check.polygon_element[check.ring_polygon[ring].to_u64()]
+}
+
+@inline
+priv fn CoverageCheck.point(check: CoverageCheck, corner: u64) -> Point { check.shared.nodes[check.shared.corners[corner].to_u64()] }
+
+/// The corner after one of a ring.
+@inline
+priv fn CoverageCheck.after(check: CoverageCheck, ring: u64, corner: u64) -> u64 {
+    if corner + 1 == check.shared.rings[ring + 1] { check.shared.rings[ring] } else { corner + 1 }
+}
+
+@inline
+priv fn CoverageCheck.before(check: CoverageCheck, ring: u64, corner: u64) -> u64 {
+    if corner == check.shared.rings[ring] { check.shared.rings[ring + 1] - 1 } else { corner - 1 }
+}
+
+/// Sides that two polygons share are right if these are on either side of it, and wrong if both are on the same.
+priv fn CoverageCheck.match_sides(mut check: CoverageCheck) {
+    // How many polygons are to the left and to the right of each side.
+    let lefts = Vec.filled<u32>(check.shared.sides.len(), 0)
+    for ring in 0..check.is_right.len() {
+        for i in check.shared.rings[ring]..check.shared.rings[ring + 1] {
+            let side = check.shared.side_at[i].to_u64()
+            if (check.shared.sides[side].from == check.shared.corners[i]) != check.is_right[ring] { lefts[side] += 1 }
+        }
+    }
+    for ring in 0..check.is_right.len() {
+        // A ring that is only a line has no inside.
+        if check.shared.rings[ring + 1] - check.shared.rings[ring] < 3 {
+            for i in check.shared.rings[ring]..check.shared.rings[ring + 1] { check.states[i] = .Matched }
+            continue
+        }
+        for i in check.shared.rings[ring]..check.shared.rings[ring + 1] {
+            let side = check.shared.side_at[i].to_u64()
+            let is_left = (check.shared.sides[side].from == check.shared.corners[i]) != check.is_right[ring]
+            let same = if is_left { lefts[side] } else { check.shared.sides[side].uses - lefts[side] }
+            check.states[i] = if same > 1 { SideState.Wrong } else if check.shared.sides[side].uses > 1 { SideState.Matched } else { SideState.Unknown }
+        }
+    }
+}
+
+priv fn CoverageCheck.index(mut check: CoverageCheck) {
+    let leaves: Vec<Box> = []
+    let bounds = Vec.filled<Box>(check.polygon_element.len(), BOX_EMPTY)
+    for ring in 0..check.is_right.len() {
+        let at = check.shared.rings[ring]
+        while at < check.shared.rings[ring + 1] {
+            let end = std.num.min(at + SIDES_IN_RUN, check.shared.rings[ring + 1])
+            let box = BOX_EMPTY
+            for i in at..end { box = box_union(box, box_of_segment(check.point(i), check.point(check.after(ring, i)))) }
+            check.runs.push(CornerLine { start: at, end: end, is_ring: false })
+            check.run_ring.push(ring.to_u32())
+            leaves.push(box)
+            let polygon = check.ring_polygon[ring].to_u64()
+            bounds[polygon] = box_union(bounds[polygon], box)
+            at = end
+        }
+    }
+    check.run_boxes = Vec.filled<Box>(box_tree_size(leaves.len()), BOX_EMPTY)
+    check.run_items = Vec.filled<u64>(leaves.len(), 0)
+    box_tree_build(leaves, [i for i in 0..leaves.len()], mut check.run_boxes, mut check.run_items)
+    check.polygon_boxes = Vec.filled<Box>(box_tree_size(bounds.len()), BOX_EMPTY)
+    check.polygon_items = Vec.filled<u64>(bounds.len(), 0)
+    box_tree_build(bounds, [i for i in 0..bounds.len()], mut check.polygon_boxes, mut check.polygon_items)
+}
+
+/// Sides that meet one of another element elsewhere than at ends of both, go into it, or are too near to it.
+priv fn CoverageCheck.find_contacts(mut check: CoverageCheck, gap: f64) {
+    for ring in 0..check.is_right.len() {
+        let element = check.element_of(ring)
+        for i in check.shared.rings[ring]..check.shared.rings[ring + 1] {
+            if check.states[i] != .Unknown { continue }
+            if check.has_wrong_contact(element, check.point(i), check.point(check.after(ring, i)), gap) { check.states[i] = .Wrong }
+        }
+    }
+}
+
+priv fn CoverageCheck.has_wrong_contact(check: CoverageCheck, element: u32, a: Point, b: Point, gap: f64) -> bool {
+    let near = box_of_segment(a, b)
+    let wide = Box { min_x: near.min_x - gap, min_y: near.min_y - gap, max_x: near.max_x + gap, max_y: near.max_y + gap }
+    let tree = BoxTree.view_of(check.run_boxes, check.run_items)
+    let cursor = tree.cursor(wide)
+    while true {
+        let found = tree.next(mut cursor)
+        if found == check.run_items.len() { return false }
+        let run = check.run_items[found]
+        let ring = check.run_ring[run].to_u64()
+        if check.element_of(ring) == element { continue }
+        for i in check.runs[run].start..check.runs[run].end {
+            let c = check.point(i)
+            let d = check.point(check.after(ring, i))
+            if !boxes_meet(wide, box_of_segment(c, d)) { continue }
+            match segment_contact(a, b, c, d) {
+                .Cross => { return true }
+                .Touch => { if check.goes_in(ring, i, a, b, c, d) { return true } }
+                .Apart => {}
+            }
+            if gap > 0.0 && is_alongside(a, b, c, d, gap) { return true }
+        }
+    }
+    false
+}
+
+/// Whether ab, which touches side cd of a ring, shares more with it than one end, or goes on inside of the ring.
+priv fn CoverageCheck.goes_in(check: CoverageCheck, ring: u64, corner: u64, a: Point, b: Point, c: Point, d: Point) -> bool {
+    let is_at_a = a == c || a == d
+    if !is_at_a && b != c && b != d { return true }
+    let node = if is_at_a { a } else { b }
+    let end = if is_at_a { b } else { a }
+    let other = if node == c { d } else { c }
+    if orientation(node, end, other) == 0 {
+        if (end.x - node.x) * (other.x - node.x) >= 0.0 && (end.y - node.y) * (other.y - node.y) >= 0.0 { return true }
+    }
+    let at = if node == c { corner } else { check.after(ring, corner) }
+    let last = check.point(check.before(ring, at))
+    let next = check.point(check.after(ring, at))
+    if !check.is_right[ring] { std.mem.swap(mut last, mut next) }
+    let is_past_last = orientation(last, node, end) < 0
+    let is_past_next = orientation(node, next, end) < 0
+    if orientation(last, node, next) < 0 { is_past_last && is_past_next } else { is_past_last || is_past_next }
+}
+
+/// How far along cd the point nearest to p on its line is.
+@inline
+priv fn share_along(p: Point, c: Point, d: Point) -> f64 {
+    let dx = d.x - c.x
+    let dy = d.y - c.y
+    ((p.x - c.x) * dx + (p.y - c.y) * dy) / (dx * dx + dy * dy)
+}
+
+/// The part of cd that is across from ab, or nothing.
+priv fn part_across(a: Point, b: Point, c: Point, d: Point) -> Option<(Point, Point)> {
+    let from = share_along(a, c, d)
+    let to = share_along(b, c, d)
+    if (from >= 1.0 && to >= 1.0) || (from <= 0.0 && to <= 0.0) { return .None }
+    .Some((point_along(from, c, d), point_along(to, c, d)))
+}
+
+@inline
+priv fn point_along(share: f64, c: Point, d: Point) -> Point {
+    if share <= 0.0 { return c }
+    if share >= 1.0 { return d }
+    Point { x: c.x + share * (d.x - c.x), y: c.y + share * (d.y - c.y) }
+}
+
+@inline
+priv fn apart(p: Point, q: Point) -> f64 { std.f64.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)) }
+
+/// Whether two sides lie along each other for longer than `gap`, and no farther apart than that.
+priv fn is_alongside(a: Point, b: Point, c: Point, d: Point, gap: f64) -> bool {
+    match part_across(c, d, a, b) {
+        .None => false
+        .Some((p, q)) => match part_across(a, b, c, d) {
+            .None => false
+            .Some((r, s)) => {
+                if apart(p, q) <= gap || apart(r, s) <= gap { return false }
+                let is_same_way = apart(p, r) <= apart(p, s)
+                let near = if is_same_way { r } else { s }
+                let far = if is_same_way { s } else { r }
+                apart(p, near) <= gap && apart(q, far) <= gap
+            }
+        }
+    }
+}
+
+/// Sides that are in another element without touching its sides. Those that follow each other in a ring and are not
+/// known to touch any are all in it, or none is.
+priv fn CoverageCheck.find_covered(mut check: CoverageCheck) {
+    for ring in 0..check.is_right.len() {
+        let start = check.shared.rings[ring]
+        let end = check.shared.rings[ring + 1]
+        // Whether the side before is part of this group, and whether that is covered.
+        let is_open = false
+        let is_covered = false
+        for i in start..end {
+            if check.states[i] != .Unknown { is_open = false; continue }
+            if !is_open {
+                is_covered = check.is_inside_other(check.element_of(ring), check.point(i))
+                is_open = true
+            }
+            if is_covered { check.states[i] = .Wrong }
+        }
+    }
+}
+
+priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p: Point) -> bool {
+    let at = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    // The ray goes to the right, past all polygons that may hold the point.
+    let right = p.x
+    let is_near = false
+    let around = BoxTree.view_of(check.polygon_boxes, check.polygon_items)
+    let holders = around.cursor(at)
+    while true {
+        let found = around.next(mut holders)
+        if found == check.polygon_items.len() { break }
+        let polygon = check.polygon_items[found]
+        if check.polygon_element[polygon] == element { continue }
+        is_near = true
+        right = std.f64.max(right, check.polygon_boxes[found].max_x)
+    }
+    if !is_near { return false }
+    let tree = BoxTree.view_of(check.run_boxes, check.run_items)
+    let cursor = tree.cursor(Box { min_x: p.x, min_y: p.y, max_x: right, max_y: p.y })
+    let on_border: Vec<u32> = []
+    while true {
+        let found = tree.next(mut cursor)
+        if found == check.run_items.len() { break }
+        let run = check.run_items[found]
+        let ring = check.run_ring[run].to_u64()
+        let polygon = check.ring_polygon[ring]
+        if check.element_of(ring) == element { continue }
+        for i in check.runs[run].start..check.runs[run].end {
+            let c = check.point(i)
+            let d = check.point(check.after(ring, i))
+            if on_segment(p, c, d) { on_border.push(polygon) }
+            if (c.y > p.y) == (d.y > p.y) { continue }
+            let is_crossed = if c.y > p.y { orientation(d, c, p) > 0 } else { orientation(c, d, p) > 0 }
+            if !is_crossed { continue }
+            if !check.is_met[polygon.to_u64()] {
+                check.is_met[polygon.to_u64()] = true
+                check.met.push(polygon)
+            }
+            check.is_odd[polygon.to_u64()] = !check.is_odd[polygon.to_u64()]
+        }
+    }
+    for polygon in on_border { check.is_odd[polygon.to_u64()] = false }
+    let is_inside = false
+    for polygon in check.met {
+        if check.is_odd[polygon.to_u64()] { is_inside = true }
+        check.is_odd[polygon.to_u64()] = false
+        check.is_met[polygon.to_u64()] = false
+    }
+    check.met.clear()
+    is_inside
+}
+
+/// Lines along the wrong sides of a ring.
+priv fn CoverageCheck.take_wrong(check: CoverageCheck, ring: u64, mut parts: Parts) {
+    let start = check.shared.rings[ring]
+    let count = check.shared.rings[ring + 1] - start
+    // Go around from a side that is right, if there is one, so that no line is cut in two where the ring starts.
+    let first = 0u64
+    while first < count && check.states[start + first] == .Wrong { first += 1 }
+    if first == count { first = 0 }
+    let is_open = false
+    for step in 0..count {
+        let i = start + (first + step) % count
+        if check.states[i] != .Wrong {
+            if is_open { parts.lines.push(parts.line_points.len()) }
+            is_open = false
+            continue
+        }
+        if !is_open { parts.line_points.push(check.point(i)) }
+        is_open = true
+        parts.line_points.push(check.point(check.after(ring, i)))
+    }
+    if is_open { parts.lines.push(parts.line_points.len()) }
+}

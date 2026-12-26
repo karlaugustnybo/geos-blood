@@ -1,8 +1,13 @@
 // Coverages: collections of polygons that share whole sides and do not overlap.
 #include "geos.h"
+#include "answer.h"
 
 uint64_t geos_coverage_simplify(
     const double *points, size_t, const uint64_t *rings, size_t, double tolerance, uint64_t keeps_border, double *kept, size_t, uint64_t *ends, size_t
+);
+uint64_t geos_coverage_check(
+    const double *points, size_t, const uint64_t *rings, size_t, const uint64_t *polygons, size_t, const uint64_t *elements, size_t,
+    double gap, uint64_t *line_counts, size_t, uint64_t to
 );
 
 static uint32_t rings_of(const Geom *g) {
@@ -77,4 +82,73 @@ API Geom *GEOSCoverageSimplifyVW_r(H h, const Geom *g, double tolerance, int kee
     } else trapped(h);
     free(points); free(kept); free(offsets); free(ends);
     return result;
+}
+
+/// The polygons at any depth of a list of geometries, which may hold others that do not count.
+typedef struct {
+    double *points; uint64_t *rings, *polygons, *elements;
+    size_t point_count, ring_count, polygon_count, element_count;
+} Cover;
+
+static void pour_polygons(const Geom *g, Cover *to) {
+    if (is_collection(g)) {
+        for (uint32_t i = 0; i < g->parts; i++) pour_polygons(g->children[i], to);
+        return;
+    }
+    if (g->type != POLYGON || is_empty(g)) return;
+    memcpy(to->points + 2 * to->point_count, g->xy, (size_t)g->count * 16);
+    for (uint32_t r = 0; r < g->parts; r++) to->rings[++to->ring_count] = to->point_count + g->offsets[r + 1];
+    to->point_count += g->count;
+    to->polygons[++to->polygon_count] = to->ring_count;
+}
+
+static void polygon_sizes(const Geom *g, size_t *points, size_t *rings, size_t *polygons) {
+    if (is_collection(g)) {
+        for (uint32_t i = 0; i < g->parts; i++) polygon_sizes(g->children[i], points, rings, polygons);
+    } else if (g->type == POLYGON) { *points += g->count; *rings += g->parts; ++*polygons; }
+}
+
+static Cover cover_of(const Geom *g) {
+    size_t points = 0, rings = 0, polygons = 0, elements = is_collection(g) ? g->parts : 1;
+    polygon_sizes(g, &points, &rings, &polygons);
+    Cover cover = {
+        .points = room((points + 1) * 16), .rings = room((rings + 1) * 8),
+        .polygons = room((polygons + 1) * 8), .elements = room((elements + 1) * 8)
+    };
+    cover.rings[0] = cover.polygons[0] = cover.elements[0] = 0;
+    for (size_t i = 0; i < elements; i++) {
+        pour_polygons(is_collection(g) ? g->children[i] : g, &cover);
+        cover.elements[++cover.element_count] = cover.polygon_count;
+    }
+    return cover;
+}
+static void cover_free(Cover *c) { free(c->points); free(c->rings); free(c->polygons); free(c->elements); }
+#define COVER(c) (c).points, (c).point_count, (c).rings, (c).ring_count + 1, (c).polygons, (c).polygon_count + 1, (c).elements, (c).element_count + 1
+
+/// 1 if valid, 0 if not, and 2 for an error.
+API int GEOSCoverageIsValid_r(H h, const Geom *g, double gap, Geom **wrong) {
+    if (wrong) *wrong = NULL;
+    if (!is_finite(g)) { fail(h, "IllegalArgumentException: Coordinates must be finite"); return 2; }
+    Cover cover = cover_of(g);
+    uint64_t *line_counts = calloc(cover.element_count + 1, 8);
+    if (!line_counts) abort();
+    Answer answer = { 0 };
+    uint64_t done = geos_coverage_check(COVER(cover), gap > 0 ? gap : 0, line_counts, cover.element_count, TO(&answer));
+    if (!done) trapped(h);
+    else if (wrong) {
+        Geom **children = room((cover.element_count + 1) * sizeof *children);
+        uint32_t at = 0;
+        for (size_t i = 0; i < cover.element_count; i++) {
+            uint32_t count = (uint32_t)line_counts[i];
+            children[i] = !count ? empty_new(LINE) : count == 1 ? answer.lines.items[at] : collection_new(MULTILINE, answer.lines.items + at, count);
+            at += count;
+        }
+        answer.lines.count = 0;
+        *wrong = collection_new(COLLECTION, children, (uint32_t)cover.element_count);
+        free(children);
+    }
+    bag_drop(&answer.lines);
+    free(line_counts);
+    cover_free(&cover);
+    return !done ? 2 : done == 1;
 }

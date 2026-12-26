@@ -795,3 +795,15 @@ pub fn simplify_coverage(points: [geometry.Point], rings: [u64], tolerance: f64,
     geometry.simplify_coverage(points, rings, tolerance, keeps_border != 0, mut kept, mut ends)
     1
 }
+
+/// Lines where polygons of a list do not fit together, and how many each element of it has. Answers 0 for a trap, 1
+/// if all fit, and 2 if not.
+@export("geos_coverage_check")
+pub fn check_coverage(
+    points: [geometry.Point], rings: [u64], polygons: [u64], elements: [u64], gap: f64, mut line_counts: [u64], to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    if geometry.check_coverage(points, rings, polygons, elements, gap, mut parts, mut line_counts) { return 1 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    2
+}
