@@ -1,0 +1,61 @@
+geos-blood is under the licence in LICENSE (0BSD), except for what is said here.
+
+GEOS
+    include/geos_c.h declares the C interface of GEOS (https://libgeos.org), and c/ provides it, so that programs made for
+    GEOS can use this library instead. No implementation of GEOS (LGPL 2.1) was read or copied for this. Where behaviour is
+    the same, it was matched to the published interface and to what GEOS answers. This project is not affiliated with GEOS.
+
+Shapely
+    shapely_wheel.sh downloads Shapely (https://github.com/shapely/shapely, BSD 3-Clause) and builds it unchanged. The wheel
+    it makes contains Shapely, with Shapely's own licence in it.
+
+JTS Topology Suite
+    Some rules follow the JTS Topology Suite (https://github.com/locationtech/jts), so that results agree with it and with
+    GEOS, which descends from it. It is available under the Eclipse Distribution License 1.0, which is below. These files
+    follow it in part:
+
+        buffer.blood               the outline around a line, what of it is left out, mitres, and offset curves
+        simplify.blood             which points stay when topology is preserved
+        concave.blood              the order in which triangles are taken away
+        corners.blood, hull_simplify.blood, coverage_simplify.blood
+                                   the order in which corners are taken, and when
+        coverage_check.blood       what counts as not fitting together
+        coverage_clean.blood       which polygon gets an overlap or a gap
+        inside.blood               when the search for the widest circle ends
+        lines.blood                the order of joined lines, and which corners are snapped
+        polygonize.blood           which rings are polygons, and which edges dangle or cut
+        lattice.blood, overlay.blood
+                                   which cell of a grid an edge passes, and what is left of an edge that collapses
+        c/heights.c                heights for points that had none
+        c/repair.c                 the steps of the structure method
+
+Eclipse Distribution License - v 1.0
+
+Copyright (c) 2007, Eclipse Foundation, Inc. and its licensors.
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+  Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+  Neither the name of the Eclipse Foundation, Inc. nor the names of its
+  contributors may be used to endorse or promote products derived from this
+  software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

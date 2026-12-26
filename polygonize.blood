@@ -1,4 +1,4 @@
-// The polygons that lines make where they meet at their ends.
+// The polygons that lines make where they meet at their ends. See NOTICE.
 namespace geometry
 
 /// What becomes of the faces between the lines.

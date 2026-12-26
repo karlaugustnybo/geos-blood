@@ -52,7 +52,8 @@ static Geom *buffer(H h, const Geom *g, double distance, GEOSBufferParams p) {
     Answer answer = { 0 };
     const Shape *shape = shape_of(g);
     if (shape->finite && shape->dimension >= 0 && isfinite(distance)) {
-        uint64_t done = unless_stopped(h, geos_buffer(SHAPE(shape), distance, (uint64_t)p.quarter, (uint32_t)p.cap, (uint32_t)p.join, p.mitre_limit, p.single_sided != 0, TO(&answer)));
+        uint64_t done;
+        QUIETLY(done = unless_stopped(h, geos_buffer(SHAPE(shape), distance, (uint64_t)p.quarter, (uint32_t)p.cap, (uint32_t)p.join, p.mitre_limit, p.single_sided != 0, TO(&answer))));
         if (done != 1) {
             if (!trapped(h)) fail(h, "TopologyException: found non-noded intersection");
             bag_drop(&answer.areas);
@@ -99,7 +100,9 @@ static bool add_offset(H h, const Geom *g, double distance, GEOSBufferParams p, 
         if (g->count < 2 || !is_finite(g)) return true;
         if (distance == 0) { bag_add(&answer->lines, line_like(g)); return true; }
         p = settled(p);
-        if (geos_offset_curve(g->xy, g->count, distance, (uint64_t)p.quarter, (uint32_t)p.join, p.mitre_limit, TO(answer)) == 1) return true;
+        uint64_t done;
+        QUIETLY(done = geos_offset_curve(g->xy, g->count, distance, (uint64_t)p.quarter, (uint32_t)p.join, p.mitre_limit, TO(answer)));
+        if (done == 1) return true;
         if (!trapped(h)) fail(h, "TopologyException: found non-noded intersection");
         return false;
     }

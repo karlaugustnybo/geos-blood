@@ -1,4 +1,4 @@
-// Places inside a geometry: one that is surely there, and the one farthest from the border.
+// Places inside a geometry: one that is surely there, and the one farthest from the border. See NOTICE.
 namespace geometry
 
 /// A place in the interior of a geometry's parts of the highest dimension. The geometry must not be empty.

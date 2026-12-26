@@ -2,7 +2,7 @@
 //
 // Around every point of the lattice is a cell, as large as a step. A cell is hot if a point or a crossing is in it.
 // An edge is replaced by the hot cells that it passes, in a row from middle to middle. This way no two edges cross
-// afterwards, except at points of the lattice, and none moves further than its cell.
+// afterwards, except at points of the lattice, and none moves further than its cell. See NOTICE.
 namespace geometry
 
 @derive(Copy)

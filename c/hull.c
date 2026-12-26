@@ -99,7 +99,7 @@ API Geom *GEOSMinimumWidth_r(H h, const Geom *g) {
     Corners c = corners_of(h, g, false);
     if (!c.points) return NULL;
     Point ends[2] = { c.points[0], c.points[0] };
-    if (c.count > 2) geos_least_width(c.points, c.count, ends, 2);
+    if (c.count > 2) QUIETLY(geos_least_width(c.points, c.count, ends, 2));
     free(c.points);
     return answer(h, g, line_between(ends));
 }

@@ -1,6 +1,6 @@
 // Time one pair of polygons in one call against GEOS's C interface, with no Python on either side.
 //
-//     cc -O2 -Iinclude c/bench_one_pair.c bin/libgeometry.dylib -lgeos_c -lm -Wl,-rpath,bin -o bin/bench_one_pair
+//     cc -O2 -Iinclude c/bench_one_pair.c -lgeos_c bin/libgeos_c.1.dylib -lm -Wl,-rpath,bin -o bin/bench_one_pair
 //     bin/bench_one_pair
 //
 // GEOS is asked in two ways: `prepared` makes and destroys its index around the question, `plain` has none.

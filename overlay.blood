@@ -1,4 +1,4 @@
-// The plane graph of two geometries, and what an overlay takes of it.
+// The plane graph of two geometries, and what an overlay takes of it. See NOTICE.
 namespace geometry
 
 /// How many times a place is inside each of the two geometries: more than once where parts of one overlap.

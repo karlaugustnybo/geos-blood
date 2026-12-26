@@ -49,7 +49,7 @@ priv fn offsets_are_valid(offsets: [u64], end: u64, step_min: u64) -> bool {
 
 /// View one geometry. `polygons` is its slice of the collection's offsets and `bounds` its bounds; `boxes`
 /// and `items` are the index that `area_index_build` wrote for it, or both empty for none.
-@inline
+@inline(always)
 pub fn Area.new(points: [Point], rings: [u64], polygons: [u64], bounds: Box, boxes: [Box], items: [u64]) -> Area {
     Area { points: points, rings: rings, polygons: polygons, bounds: bounds, tree: BoxTree.view_of(boxes, items) }
 }
@@ -80,7 +80,7 @@ pub fn edge_count(rings: [u64], polygons: [u64]) -> u64 {
 pub fn Area.is_empty(area: Area) -> bool { area.polygons.len() < 2 }
 
 /// The rings of a geometry stand together: first..end.
-@inline
+@inline(always)
 pub fn Area.ring_range(area: Area) -> (u64, u64) {
     if area.is_empty() { return (0, 0) };
     (area.polygons[0], area.polygons[area.polygons.len() - 1])
@@ -168,7 +168,7 @@ pub fn IndexRoom.index(mut room: IndexRoom, points: [Point], rings: [u64], polyg
 }
 
 /// The same geometry with the index that `room` holds, which must be of it.
-@inline
+@inline(always)
 pub fn Area.with_index(area: Area, room: IndexRoom) -> Area {
     Area { points: area.points, rings: area.rings, polygons: area.polygons, bounds: area.bounds, tree: BoxTree.view_of(room.boxes, room.items) }
 }
@@ -182,7 +182,7 @@ priv fn rings_in_order(points: [Point], offsets: [u64]) -> Vec<u64> {
 }
 
 /// The box of a whole run: its edges have one point more than there are edges.
-@inline
+@inline(always)
 priv fn box_of_full_run(part: [Point]) -> Box {
     let a = std.simd.f64x4.from_array([part[0].x, part[0].y, part[1].x, part[1].y])
     let b = std.simd.f64x4.from_array([part[2].x, part[2].y, part[3].x, part[3].y])
@@ -255,12 +255,12 @@ pub struct RunCursor {
     edges: u64
 }
 
-@inline
+@inline(always)
 pub fn Area.cursor(area: Area, query: Box) -> RunCursor {
     RunCursor { tree: area.tree.cursor(query), polygon: 1, ring: if area.is_empty() { 0 } else { area.polygons[0] }, edges: 0 }
 }
 
-@inline
+@inline(always)
 pub fn Area.next(area: Area, mut cursor: RunCursor) -> Option<Run> {
     if area.tree.items.len() == 0 { return area.next_unindexed(mut cursor) }
     let leaf = area.tree.next(mut cursor.tree)
@@ -269,7 +269,7 @@ pub fn Area.next(area: Area, mut cursor: RunCursor) -> Option<Run> {
 }
 
 /// Run number `leaf` of an area with an index.
-@inline
+@inline(always)
 pub fn Area.run(area: Area, leaf: u64) -> Run {
     let item = area.tree.items[leaf]
     let start = item & 0xffff_ffff
@@ -299,7 +299,7 @@ priv fn Area.next_unindexed(area: Area, mut cursor: RunCursor) -> Option<Run> {
 }
 
 /// One bit for each edge of the run, the first one lowest, that is not wholly on one side of `near`.
-@inline
+@inline(always)
 pub fn Area.edges_near(area: Area, run: Run, near: Box) -> u64 {
     let part = area.points[run.start..run.end + 1]
     if part.len() == RUN_EDGES + 1 { return eight_near(part, near) }
@@ -347,7 +347,7 @@ priv fn sides_outside(p: Point, bounds: Box) -> u64 {
 }
 
 /// Whether a level just above `y` crosses the boundary in runs first..=last an odd number of times.
-@inline
+@inline(always)
 pub fn Area.crosses_level_odd(area: Area, first: u64, last: u64, y: f64) -> bool {
     let start = area.tree.items[first]
     let end = area.run(last)
@@ -412,7 +412,7 @@ pub fn ring_is_ccw(points: [Point], start: u64, end: u64) -> bool {
     corner_is_ccw(points, start, end, corner)
 }
 
-@inline
+@inline(always)
 priv fn is_lower_left(p: Point, best: Point) -> bool { p.x < best.x || (p.x == best.x && p.y < best.y) }
 
 /// The turn at the lowest of its leftmost points is the way that a ring runs as a whole.

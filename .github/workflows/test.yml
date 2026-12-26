@@ -12,15 +12,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15, library: libgeometry.dylib }      # arm64
-          - { os: ubuntu-24.04, library: libgeometry.so }     # x86-64
-          - { os: ubuntu-24.04-arm, library: libgeometry.so } # arm64
+        # arm64, x86-64 and arm64.
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       PYTHONPATH: python
-      PYTHON: uv run --no-project --python 3.13 --with numpy==2.5.5 --with shapely==2.2.0 python
+      RUN: uv run --no-project --python 3.13 --with numpy==2.5.5 --with shapely==2.2.0 python
     steps:
       - uses: actions/checkout@v7
       # Blood's setup-blood action does not support Linux arm64; its installer does,
@@ -40,11 +38,14 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood lint
-      - run: blood build geometry --emit cdylib --lto thin --emit-header include/geometry.h -o bin/${{ matrix.library }}
+      - run: ./build.sh
       - name: The committed header is current
         run: git diff --exit-code include
       - name: Results are the same bytes on every platform
-        run: $PYTHON python/fingerprint.py
+        run: $RUN python/fingerprint.py
       - name: Compare with Shapely
-        run: $PYTHON python/differential.py --rounds 6
-      - run: $PYTHON python/bench.py
+        run: $RUN python/differential.py --rounds 6
+      - run: $RUN python/bench.py
+      # Shapely on GEOS's interface.
+      - run: ./shapely_wheel.sh
+      - run: tests/run.sh

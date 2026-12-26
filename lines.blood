@@ -1,4 +1,4 @@
-// Lines cut to a rectangle, joined end to end, and snapped to points.
+// Lines cut to a rectangle, joined end to end, and snapped to points. See NOTICE.
 namespace geometry
 
 /// Add the parts of the lines inside `bounds`. What runs along its border is left out.

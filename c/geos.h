@@ -3,6 +3,7 @@
 #define GEOS_BLOOD_H
 
 #include <math.h>
+#include <fenv.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -132,6 +133,10 @@ bool curved_length(H h, const Geom *g, double *length);
 /// Always false, after it said that curves are not for algorithms.
 bool refuse_curves(H h);
 #define NO_CURVES(h, g, otherwise) do { if ((g) && (g)->curved && !refuse_curves(h)) return otherwise; } while (0)
+
+/// Compiled code may divide before it knows whether it needs the quotient. NumPy would warn of that, so where it happens
+/// the processor's notes of invalid operations are put back.
+#define QUIETLY(...) do { fexcept_t noted; fegetexceptflag(&noted, FE_ALL_EXCEPT); __VA_ARGS__; fesetexceptflag(&noted, FE_ALL_EXCEPT); } while (0)
 
 /// Geometries that an algorithm answers, one after another.
 typedef struct { Geom **items; uint32_t count, room; int srid; bool failed; } Bag;

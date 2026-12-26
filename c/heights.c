@@ -1,4 +1,4 @@
-// Heights for what an algorithm made in the plane, taken from the geometries it was made of.
+// Heights for what an algorithm made in the plane, taken from the geometries it was made of. See NOTICE.
 #include "geos.h"
 #include "heights.h"
 #include "overlay.h"

@@ -1,4 +1,4 @@
-// Making geometries valid.
+// Making geometries valid. See NOTICE.
 #include "answer.h"
 #include "heights.h"
 #include "overlay.h"
