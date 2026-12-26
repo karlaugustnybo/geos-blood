@@ -24,6 +24,10 @@ pub fn add_cell_shares(area: Area, is_line: bool, grid: Box, columns: u64, rows:
     let first_row = cell_number((area.bounds.min_y - grid.min_y) / tall, rows)
     let column_count = cell_number((area.bounds.max_x - grid.min_x) / width, columns) + 1 - first_column
     let row_count = cell_number((area.bounds.max_y - grid.min_y) / tall, rows) + 1 - first_row
+    if !is_line && is_box(area) {
+        add_box_shares(area.bounds, grid, width, tall, first_column, column_count, first_row, row_count, columns, rows, mut cells)
+        return
+    }
     let shares = CellShares {
         column: first_column, row: first_row, column_count: column_count, row_count: row_count
         inside: Vec.filled<f64>(column_count * row_count, 0.0), height: Vec.filled<f64>(column_count * row_count, 0.0)
@@ -60,6 +64,49 @@ pub fn add_cell_shares(area: Area, is_line: bool, grid: Box, columns: u64, rows:
             to_the_left += shares.height[at]
         }
     }
+}
+
+/// Whether an area is one upright rectangle.
+priv fn is_box(area: Area) -> bool {
+    if area.rings.len() != 2 || area.points.len() != 5 { return false }
+    for i in 0u64..4 {
+        let p = area.points[i]
+        let q = area.points[i + 1]
+        // Sides go across and up in turns.
+        if (p.x == q.x) == (p.y == q.y) { return false }
+        if i > 0 && (area.points[i - 1].x == p.x) == (p.x == q.x) { return false }
+    }
+    true
+}
+
+/// How much of cell `number` of a row of cells lies between two places, which count cells.
+@inline
+priv fn covered_part(number: u64, from: f64, to: f64) -> f64 {
+    let start = number.to_f64()
+    let part = std.f64.min(to, start + 1.0) - std.f64.max(from, start)
+    // Less is from rounding.
+    if part < 1e-12 { 0.0 } else { part }
+}
+
+/// The same for a rectangle, of which each cell has a share in width times a share in height.
+priv fn add_box_shares(
+    box: Box, grid: Box, width: f64, tall: f64, first_column: u64, column_count: u64, first_row: u64, row_count: u64, columns: u64, rows: u64
+    mut cells: [f32]
+) {
+    let left = (box.min_x - grid.min_x) / width
+    let right = (box.max_x - grid.min_x) / width
+    let across = [covered_part(first_column + i, left, right) for i in 0..column_count]
+    let low = (box.min_y - grid.min_y) / tall
+    let high = (box.max_y - grid.min_y) / tall
+    for row in first_row..first_row + row_count {
+        let up = covered_part(row, low, high)
+        let out = (rows - 1 - row) * columns + first_column
+        add_scaled(across[0..column_count], up, mut cells[out..out + column_count])
+    }
+}
+
+priv fn add_scaled(shares: [f64], scale: f64, mut cells: [f32]) {
+    for i in 0..std.num.min(shares.len(), cells.len()) { cells[i] += (shares[i] * scale).to_f32() }
 }
 
 /// The cell that a place is in, or the nearest.

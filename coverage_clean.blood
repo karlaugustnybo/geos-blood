@@ -292,6 +292,12 @@ priv fn Shares.is_narrow(shares: Shares, face: u64, width: f64) -> bool {
     let polygons: [u64] = shares.faces.polygons[face..face + 2]
     let bounds = bounds_of(shares.faces.points, shares.faces.rings, polygons)
     if std.f64.min(bounds.max_x - bounds.min_x, bounds.max_y - bounds.min_y) <= width { return true }
+    if polygons[1] - polygons[0] == 1 {
+        // Moving the border of a polygon without holes inwards does not make it longer, so its area is at most its
+        // border times the radius of the largest circle.
+        let border = length_of(shares.faces.points[shares.faces.rings[polygons[0]]..shares.faces.rings[polygons[1]]])
+        if 2.0 * shares.areas[face] > width * border * 1.001 { return false }
+    }
     !fits_wider(Area.new(shares.faces.points, shares.faces.rings, polygons, bounds, [], []), width)
 }
 
