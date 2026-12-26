@@ -1,0 +1,124 @@
+// Geometry objects behind the C API of GEOS, and the calls into Blood, where the geometry itself is done.
+#ifndef GEOS_BLOOD_H
+#define GEOS_BLOOD_H
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define API __attribute__((visibility("default")))
+
+enum { POINT, LINE, RING, POLYGON, MULTIPOINT, MULTILINE, MULTIPOLYGON, COLLECTION, SEQUENCE = -1 };
+
+typedef struct { double min_x, min_y, max_x, max_y; } Box;
+typedef struct { double x, y; } Point;
+
+/// One kind of parts in flat arrays, laid out as area.blood says. Of lines, each is a "polygon" of one open ring.
+typedef struct {
+    const double *points; size_t point_count;
+    const uint64_t *rings; size_t ring_offsets;
+    const uint64_t *polygons; size_t polygon_offsets;
+    const Box *boxes; size_t box_count;
+    const uint64_t *items; size_t item_count;
+} Layer;
+
+/// All that an algorithm needs to know of a geometry, whatever its type: its points, lines and polygons apart,
+/// without the empty ones. Made once for each geometry.
+typedef struct Shape {
+    Layer dots, lines, areas;
+    Box box;
+    bool finite;
+    _Atomic(void *) dots_index;
+} Shape;
+
+typedef struct GEOSGeom_t Geom;
+typedef Geom GEOSGeometry;
+/// A sequence is a geometry that has no type yet, so that making a line of one copies nothing.
+typedef Geom GEOSCoordSequence;
+
+struct GEOSGeom_t {
+    double *xy, *z, *m;
+    uint32_t count;       ///< Points in xy, for a polygon those of all rings.
+    uint32_t parts;       ///< Rings of a polygon, children of a collection.
+    int32_t type;
+    int32_t srid;
+    bool has_z, has_m;
+    bool is_view;         ///< A ring within its polygon, which owns the memory.
+    double grid;
+    void *user;
+    Geom *rings;          ///< A polygon's own, in the same block.
+    uint64_t *offsets;    ///< Where each ring starts in xy, and the end.
+    Geom **children;
+    uint64_t one[2];      ///< The offsets of the only element: 0 and the number of rings.
+    uint64_t span[2];     ///< The offsets of the only sequence.
+    Box box;
+    atomic_int box_state; ///< 0 unknown, 1 finite, 2 with NaN or infinities.
+    _Atomic(Shape *) shape;
+};
+
+typedef void (*GEOSMessageHandler)(const char *, ...);
+typedef void (*GEOSMessageHandler_r)(const char *, void *);
+
+typedef struct GEOSContextHandle_HS {
+    GEOSMessageHandler notice_old, error_old;
+    GEOSMessageHandler_r notice, error;
+    void *notice_data, *error_data;
+    int (*interrupt)(void *);
+    void *interrupt_data;
+    int wkb_dims, wkb_order;
+} Context, *GEOSContextHandle_t;
+typedef GEOSContextHandle_t H;
+
+// object.c
+void fail(H h, const char *format, ...) __attribute__((format(printf, 2, 3)));
+void notice(H h, const char *format, ...) __attribute__((format(printf, 2, 3)));
+/// Whether the last call into Blood stopped on an error, which is then reported.
+bool trapped(H h);
+void *room(size_t size);
+Geom *sequence_new(uint32_t count, bool has_z, bool has_m);
+Geom *leaf_new(int type, uint32_t count, bool has_z, bool has_m);
+/// A polygon with room for its points; ring r has counts[r] of them.
+Geom *polygon_new(uint32_t rings, const uint32_t *counts, bool has_z, bool has_m);
+/// Takes the children, not the array.
+Geom *collection_new(int type, Geom **children, uint32_t count);
+/// An empty geometry of a type.
+Geom *empty_new(int type);
+Geom *geom_clone(const Geom *g);
+void geom_free(Geom *g);
+void geom_changed(Geom *g);
+bool is_empty(const Geom *g);
+int dimension(const Geom *g);
+bool any_z(const Geom *g);
+bool any_m(const Geom *g);
+Box box_of(const Geom *g);
+bool is_finite(const Geom *g);
+const Shape *shape_of(const Geom *g);
+/// The same, with a tree over the points if there are many.
+const Shape *shape_with_dots(const Geom *g);
+static inline bool is_collection(const Geom *g) { return g->type >= MULTIPOINT; }
+static inline bool boxes_meet(Box a, Box b) {
+    return a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y;
+}
+
+/// Geometries that an algorithm answers, one after another.
+typedef struct { Geom **items; uint32_t count, room; int srid; bool failed; } Bag;
+void bag_add(Bag *bag, Geom *g);
+/// One geometry of everything in the bag: itself if alone, a Multi if all are of one kind, or else a collection.
+Geom *bag_close(Bag *bag, int type_if_empty);
+/// The same, but always of this collection type.
+Geom *bag_close_as(Bag *bag, int type);
+void bag_drop(Bag *bag);
+
+// Slices as Blood takes them.
+#define LAYER_TYPES const double *, size_t, const uint64_t *, size_t, const uint64_t *, size_t, const Box *, size_t, const uint64_t *, size_t
+#define LAYER(l) (l).points, (l).point_count, (l).rings, (l).ring_offsets, (l).polygons, (l).polygon_offsets, \
+    (l).boxes, (l).box_count, (l).items, (l).item_count
+#define SHAPE_TYPES LAYER_TYPES, LAYER_TYPES, LAYER_TYPES, const Box *, size_t
+#define SHAPE(s) LAYER((s)->dots), LAYER((s)->lines), LAYER((s)->areas), &(s)->box, 1
+
+#endif

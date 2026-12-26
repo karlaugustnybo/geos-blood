@@ -1,0 +1,67 @@
+// What the C layer in c/ calls: GEOS's own interface is there, and the geometry is here. Each slice comes as
+// (pointer, length). A call that traps returns 0, and the C layer then reports the trap.
+namespace geometry.geos
+
+const POINT: u8 = 46
+const EXPONENT: u8 = 101
+const MINUS: u8 = 45
+const PLUS: u8 = 43
+const ZERO: u8 = 48
+
+/// The shortest decimal digits that read back as `value`, as numbers 0 to 9 without zeros at the end.
+/// `exponent` gets the power of ten of the first one. `value` is finite and not 0. Answers how many there are.
+@export("geos_shortest")
+pub fn shortest(value: f64, mut digits: [u8], mut exponent: [i32]) -> u64 {
+    let text = ""
+    std.text.push_f64_shortest(mut text, value.abs())
+    let count: u64 = 0
+    let kept: u64 = 0
+    // Digits before the point, less one, or as many as there are zeros after it.
+    let power: i32 = -1
+    let written: i32 = 0
+    let is_negative = false
+    let part: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == POINT { part = 1; continue }
+        if byte == EXPONENT { part = 2; continue }
+        if byte == MINUS { is_negative = true; continue }
+        if byte == PLUS { continue }
+        let digit = byte - ZERO
+        if part == 2 { written = written * 10 + digit.to_i32(); continue }
+        if count == 0 && digit == 0 {
+            if part == 1 { power -= 1 }
+            continue
+        }
+        if part == 0 { power += 1 }
+        digits[count] = digit
+        count += 1
+        if digit != 0 { kept = count }
+    }
+    exponent[0] = power + (if is_negative { -written } else { written })
+    kept
+}
+
+/// The number nearest to a decimal text, which must be a plain one.
+@export("geos_parse")
+pub fn parse(text: [u8]) -> f64 {
+    std.num.parse_f64(std.text.from_utf8_slice(text) ?? "") ?? std.f64.NAN
+}
+
+@export("geos_index_items")
+pub fn index_items(rings: [u64], polygons: [u64]) -> u64 { geometry.area_index_items(rings, polygons) }
+
+@export("geos_tree_size")
+pub fn tree_size(count: u64) -> u64 { geometry.box_tree_size(count) }
+
+@export("geos_index_build")
+pub fn index_build(
+    points: [geometry.Point], rings: [u64], polygons: [u64], mut boxes: [geometry.Box], mut items: [u64]
+) {
+    geometry.area_index_build(points, rings, polygons, mut boxes, mut items)
+}
+
+@export("geos_dots_index")
+pub fn dots_index(points: [geometry.Point], mut boxes: [geometry.Box], mut items: [u64]) {
+    geometry.box_tree_build([geometry.box_of_segment(p, p) for p in points], [i for i in 0..points.len()], mut boxes, mut items)
+}
