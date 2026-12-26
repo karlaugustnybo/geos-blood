@@ -3,7 +3,8 @@
 //
 // Which edges meet is decided exactly. A crossing is then rounded to the nearest point there is, a few ulps from
 // both edges, so an edge moves a little when it is cut there. That is harmless unless something else is as near,
-// which `Cuts.is_risky` tells. Then points nearer than a tolerance are made one, an edge is cut at every point that
+// which `Cuts.is_risky` tells. Those places are looked at again with the edge as it is then (`rounding_holds`). If
+// something did pass to the other side, points nearer than a tolerance are made one, an edge is cut at every point that
 // near to it, and the pieces are cut again, until nothing new is found.
 namespace geometry
 
@@ -138,6 +139,8 @@ pub struct Cuts {
     pub is_rounded: bool
     /// Whether something is so near a node or an edge that rounding may have put it on the wrong side.
     pub is_risky: bool
+    /// The boxes of those things, but no more than `RISKY_MAX`.
+    risky: Vec<Box>
     /// Whether there is a node where no strand ends.
     pub is_new: bool
     /// Whether two edges are the same.
@@ -155,7 +158,7 @@ priv fn Cuts.set(mut cuts: Cuts, i: u64) { cuts.at_points[i / 64] = cuts.at_poin
 pub fn find_cuts(strands: Strands, index: StrandIndex, tolerance: f64, mut spots: Spots) -> Cuts {
     let cuts = Cuts {
         at_points: Vec.filled<u64>(strands.points.len() / 64 + 1, 0), inside: []
-        is_rounded: false, is_risky: false, is_new: false, has_doubles: false
+        is_rounded: false, is_risky: false, risky: [], is_new: false, has_doubles: false
     }
     for strand in strands.list {
         if strand.is_ring { continue }
@@ -225,7 +228,7 @@ priv fn sort_cuts(mut cuts: Cuts, slack: f64) {
         let here = cuts.inside[i]
         if here.edge == before.edge {
             if here.point == before.point { continue }
-            if here.along - before.along < GAP_SLACKS_MIN * slack { cuts.is_risky = true }
+            if here.along - before.along < GAP_SLACKS_MIN * slack { cuts.note_risk(box_of_segment(before.point, here.point)) }
         }
         cuts.inside[kept] = here
         kept += 1
@@ -337,7 +340,7 @@ priv fn Finder.compare_in_row(finder: Finder, strand: u64, i: u64, j: u64, mut c
     let reach = (b.x - a.x).abs() + (b.y - a.y).abs() + (d.x - b.x).abs() + (d.y - b.y).abs()
     if turn.abs() > 2.0 * finder.slack * reach { return }
     let is_back = orientation(a, b, d) == 0
-    if !is_back { cuts.is_risky = true }
+    if !is_back { cuts.note_risk(box_union(box_of_segment(a, b), box_of_segment(b, d))) }
     if !is_back && finder.tolerance == 0.0 { return }
     if is_back { finder.cut_at_point(strand, first + 1, mut cuts) }
     if finder.is_on(a, b, d) {
@@ -386,7 +389,7 @@ priv fn Finder.is_on(finder: Finder, p: Point, a: Point, b: Point) -> bool {
 priv fn Finder.compare_near(finder: Finder, strand: u64, i: u64, other: u64, j: u64, mut cuts: Cuts) {
     let points = finder.points
     let contact = segment_contact(points[i], points[i + 1], points[j], points[j + 1])
-    if contact == .Apart && finder.tolerance == 0.0 && cuts.is_risky { return }
+    if contact == .Apart && finder.tolerance == 0.0 && cuts.risky.len() == RISKY_MAX { return }
     let is_forward = points[i] == points[j] && points[i + 1] == points[j + 1]
     let is_backward = points[i] == points[j + 1] && points[i + 1] == points[j]
     if is_forward || is_backward { cuts.has_doubles = true }
@@ -398,13 +401,13 @@ priv fn Finder.compare_near(finder: Finder, strand: u64, i: u64, other: u64, j: 
             touches = true
             finder.cut_edge(strand, i, p, mut cuts)
             finder.cut_at_point(other, j + end, mut cuts)
-        } else if segment_distance(p, points[i], points[i + 1]) <= near { cuts.is_risky = true }
+        } else if segment_distance(p, points[i], points[i + 1]) <= near { cuts.note_risk(box_of_segment(p, p)) }
         let q = points[i + end]
         if finder.is_on(q, points[j], points[j + 1]) {
             touches = true
             finder.cut_edge(other, j, q, mut cuts)
             finder.cut_at_point(strand, i + end, mut cuts)
-        } else if segment_distance(q, points[j], points[j + 1]) <= near { cuts.is_risky = true }
+        } else if segment_distance(q, points[j], points[j + 1]) <= near { cuts.note_risk(box_of_segment(q, q)) }
     }
     if contact == .Cross && !touches { finder.cross(strand, i, other, j, mut cuts) }
 }
@@ -421,7 +424,11 @@ priv fn Finder.cross(finder: Finder, strand: u64, i: u64, other: u64, j: u64, mu
     let turn = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x)
     let lengths = ((b.x - a.x).abs() + (b.y - a.y).abs()) * ((d.x - c.x).abs() + (d.y - c.y).abs())
     let gap = lesser(lesser(steps_between(p, a), steps_between(p, b)), lesser(steps_between(p, c), steps_between(p, d)))
-    if !(turn.abs() > ANGLE_MIN * lengths) || !(gap > GAP_SLACKS_MIN * finder.slack) { cuts.is_risky = true }
+    if !(turn.abs() > ANGLE_MIN * lengths) {
+        cuts.note_risk(box_common(box_of_segment(a, b), box_of_segment(c, d)))
+    } else if !(gap > GAP_SLACKS_MIN * finder.slack) {
+        cuts.note_risk(box_of_segment(p, p))
+    }
     cuts.is_rounded = true
     finder.cut_edge(strand, i, p, mut cuts)
     finder.cut_edge(other, j, p, mut cuts)
@@ -452,6 +459,104 @@ priv fn Finder.cut_at_point(finder: Finder, strand: u64, i: u64, mut cuts: Cuts)
     let at = if whole.is_ring && i == whole.end { whole.start } else { i }
     if whole.is_ring || (at != whole.start && at != whole.end) { cuts.is_new = true }
     cuts.set(at)
+}
+
+/// So many risky places are looked at by themselves, with so many parts of edges near each.
+const RISKY_MAX: u64 = 256
+const PARTS_NEAR_MAX: u64 = 256
+/// Rounding moves a point by less than this many slacks.
+const RISK_SLACKS: f64 = 16.0
+/// The number of a cut in place of that of a point.
+const IS_CUT: u64 = 0xffff_ffff_ffff_ffff
+
+@inline(never)
+priv fn Cuts.note_risk(mut cuts: Cuts, box: Box) {
+    cuts.is_risky = true
+    if cuts.risky.len() < RISKY_MAX { cuts.risky.push(box) }
+}
+
+/// A part of an edge between two nodes or ends of it, with the numbers of the points there.
+@derive(Copy)
+priv struct EdgePart {
+    a: Point
+    b: Point
+    a_number: u64
+    b_number: u64
+}
+
+/// Whether near the risky places nothing meets, or comes nearer than the tolerance, but at nodes once the edges are
+/// cut and go through rounded points.
+pub fn rounding_holds(strands: Strands, index: StrandIndex, cuts: Cuts, tolerance: f64) -> bool {
+    if cuts.risky.len() == RISKY_MAX { return false }
+    let tree = BoxTree.view_of(index.boxes, index.items)
+    let parts: Vec<EdgePart> = []
+    for place in cuts.risky {
+        let near = widened(place, RISK_SLACKS * index.slack)
+        parts.clear()
+        let cursor = tree.cursor(near)
+        while true {
+            let leaf = tree.next(mut cursor)
+            if leaf == index.rows.len() { break }
+            let row = index.rows[leaf]
+            for i in row.start..row.end {
+                if !boxes_meet(near, box_of_segment(strands.points[i], strands.points[i + 1])) { continue }
+                add_parts(strands, strands.list[row.strand], cuts, i, near, mut parts)
+            }
+            if parts.len() > PARTS_NEAR_MAX { return false }
+        }
+        for part in parts { if distance_of(part.a, part.b) <= tolerance { return false } }
+        for i in 1..parts.len() {
+            for j in 0..i { if !share_only_nodes(parts[i], parts[j], cuts, tolerance) { return false } }
+        }
+    }
+    true
+}
+
+/// Add the parts of the edge from point `i` that are near.
+priv fn add_parts(strands: Strands, strand: Strand, cuts: Cuts, i: u64, near: Box, mut parts: Vec<EdgePart>) {
+    let last = strands.points[i + 1]
+    let last_number = if strand.is_ring && i + 1 == strand.end { strand.start } else { i + 1 }
+    let at = strands.points[i]
+    let number = i
+    // The cuts of an edge are in a row.
+    let low: u64 = 0
+    let high = cuts.inside.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if cuts.inside[middle].edge < i { low = middle + 1 } else { high = middle }
+    }
+    while low < cuts.inside.len() && cuts.inside[low].edge == i {
+        let next = cuts.inside[low].point
+        if boxes_meet(near, box_of_segment(at, next)) { parts.push(EdgePart { a: at, b: next, a_number: number, b_number: IS_CUT }) }
+        at = next
+        number = IS_CUT
+        low += 1
+    }
+    if boxes_meet(near, box_of_segment(at, last)) { parts.push(EdgePart { a: at, b: last, a_number: number, b_number: last_number }) }
+}
+
+priv fn share_only_nodes(one: EdgePart, other: EdgePart, cuts: Cuts, tolerance: f64) -> bool {
+    let has_a = one.a == other.a || one.a == other.b
+    let has_b = one.b == other.a || one.b == other.b
+    if !has_a && !has_b {
+        if segment_contact(one.a, one.b, other.a, other.b) != .Apart { return false }
+        let ends_apart = lesser(segment_distance(one.a, other.a, other.b), segment_distance(one.b, other.a, other.b))
+        return lesser(ends_apart, lesser(segment_distance(other.a, one.a, one.b), segment_distance(other.b, one.a, one.b))) > tolerance
+    }
+    if has_a && !is_same_node(one.a_number, if one.a == other.a { other.a_number } else { other.b_number }, cuts) { return false }
+    if has_b && !is_same_node(one.b_number, if one.b == other.a { other.a_number } else { other.b_number }, cuts) { return false }
+    // Two parts with the same ends are one.
+    if has_a && has_b { return true }
+    let shared = if has_a { one.a } else { one.b }
+    let end = if has_a { one.b } else { one.a }
+    let other_end = if other.a == shared { other.b } else { other.a }
+    lesser(segment_distance(end, shared, other_end), segment_distance(other_end, shared, end)) > tolerance
+}
+
+/// Whether two points at one place are nodes, or both are not.
+@inline
+priv fn is_same_node(number: u64, other: u64, cuts: Cuts) -> bool {
+    (number == IS_CUT || cuts.is_at(number)) == (other == IS_CUT || cuts.is_at(other))
 }
 
 /// Points, none nearer to another than a tolerance.

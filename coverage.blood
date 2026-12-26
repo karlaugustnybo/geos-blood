@@ -70,7 +70,7 @@ priv fn kept_runs(strands: Strands, is_kept: [bool]) -> Strands {
 priv fn cuts_at_shared_points(strands: Strands) -> Cuts {
     let cuts = Cuts {
         at_points: Vec.filled<u64>(strands.points.len() / 64 + 1, 0), inside: []
-        is_rounded: false, is_risky: false, is_new: false, has_doubles: false
+        is_rounded: false, is_risky: false, risky: [], is_new: false, has_doubles: false
     }
     let numbers = NodeNumbers.new(strands.points.len())
     let nodes: Vec<Point> = Vec.with_capacity<Point>(strands.points.len())

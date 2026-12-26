@@ -402,11 +402,11 @@ pub fn settle(mut strands: Strands, mut graph: Graph, allows_negative: bool) -> 
     let no_spots = Spots.new(0.0)
     let cuts = find_cuts(strands, index, 0.0, mut no_spots)
     graph = Graph.new(strands, cut_strands(strands, cuts))
-    if !cuts.is_rounded || !cuts.is_risky {
+    let tolerance = TOLERANCE_SLACKS * index.slack
+    if !cuts.is_rounded || !cuts.is_risky || rounding_holds(strands, index, cuts, tolerance) {
         graph.find_depths(strands, index)
         if !graph.is_broken { return if !allows_negative && graph.conflict(strands).is_some() { .NotValid } else { .Done } }
     }
-    let tolerance = TOLERANCE_SLACKS * index.slack
     for _ in 0..TOLERANCES_MAX {
         for _ in 0..ROUNDS_MAX {
             let spots = Spots.new(tolerance)
