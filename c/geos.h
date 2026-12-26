@@ -102,7 +102,11 @@ int dimension(const Geom *g);
 bool any_z(const Geom *g);
 bool any_m(const Geom *g);
 Box box_of(const Geom *g);
-bool is_finite(const Geom *g);
+static inline bool is_finite(const Geom *g) {
+    int state = atomic_load_explicit(&((Geom *)g)->box_state, memory_order_acquire);
+    if (!state) { box_of(g); state = atomic_load_explicit(&((Geom *)g)->box_state, memory_order_acquire); }
+    return state != 2;
+}
 /// How many points a geometry has, with those of its parts, and a copy of them. Answers where the copy ends.
 size_t point_count(const Geom *g);
 double *pour_points(const Geom *g, double *to);

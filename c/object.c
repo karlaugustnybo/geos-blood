@@ -343,8 +343,6 @@ Box box_of(const Geom *constant) {
     return box;
 }
 
-bool is_finite(const Geom *g) { box_of(g); return atomic_load(&((Geom *)g)->box_state) != 2; }
-
 // Shapes.
 
 enum { INDEXED_EDGES_MIN = 65 };

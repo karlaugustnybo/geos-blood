@@ -233,6 +233,24 @@ priv fn nearest_last(mut waiting: Vec<NodesApart>, first: u64) {
     }
 }
 
+/// No more points than this are compared without looking at boxes of parts of them first.
+const SHORT_ROW: u64 = 33
+
+/// Whether a geometry is a single row of few points, which are compared as they are.
+@inline
+priv fn is_short_row(shape: Shape) -> bool {
+    shape.dots.is_empty() && shape.lines.rings.len() + shape.areas.rings.len() <= 3 && shape.lines.points.len() + shape.areas.points.len() <= SHORT_ROW
+}
+
+priv fn compare_rows(a: Shape, b: Shape, mut nearest: Nearest) {
+    let gap = box_gap_square(a.bounds, b.bounds)
+    if gap >= nearest.square { return }
+    let pair = NodesApart { a: Node { level: 0, index: 0, bounds: a.bounds }, b: Node { level: 0, index: 0, bounds: b.bounds }, gap: gap }
+    let a_points = if a.lines.is_empty() { a.areas.points } else { a.lines.points }
+    let b_points = if b.lines.is_empty() { b.areas.points } else { b.lines.points }
+    compare_pieces(a_points, b_points, pair, mut nearest)
+}
+
 priv fn compare_pieces(a: [Point], b: [Point], pair: NodesApart, mut nearest: Nearest) {
     if pair.gap == 0.0 && a.len() > 1 && b.len() > 1 && find_crossing(a, b, mut nearest) { return }
     points_to_edges(a, b, pair.b.bounds, false, mut nearest)
@@ -253,6 +271,15 @@ priv fn find_crossing(a: [Point], b: [Point], mut nearest: Nearest) -> bool {
 }
 
 priv fn points_to_edges(points: [Point], edges: [Point], edges_bounds: Box, is_swapped: bool, mut nearest: Nearest) {
+    // The point nearest to the box is likely near the answer, and rules most others out.
+    let first: u64 = 0
+    let least = std.f64.INFINITY
+    for i in 0..points.len() {
+        let gap = box_gap_square(box_of_segment(points[i], points[i]), edges_bounds)
+        if gap < least { least = gap; first = i }
+    }
+    if least >= nearest.square { return }
+    point_to_edges(points[first], edges, is_swapped, mut nearest)
     for p in points {
         if box_gap_square(box_of_segment(p, p), edges_bounds) >= nearest.square { continue }
         point_to_edges(p, edges, is_swapped, mut nearest)
@@ -376,7 +403,9 @@ pub fn nearest_of(a: Shape, b: Shape, enough: f64, below: f64, mut search: Searc
         if find_within(a.areas, b, false, mut nearest) { return nearest }
         if find_within(b.areas, a, true, mut nearest) { return nearest }
     }
-    if is_lone_dot(a) {
+    if is_short_row(a) && is_short_row(b) {
+        compare_rows(a, b, mut nearest)
+    } else if is_lone_dot(a) {
         search.search_from_point(a.dots[0], b, enough, false, mut nearest)
     } else if is_lone_dot(b) {
         search.search_from_point(b.dots[0], a, enough, true, mut nearest)

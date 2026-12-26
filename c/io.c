@@ -43,15 +43,55 @@ static bool round_digits(uint8_t *digits, int *count, int keep) {
     return true;
 }
 
+/// Most numbers can be made whole by a power of ten and rounded there. False if this one may come out differently: if
+/// it is near the middle between two results, or too large, or so small that other rules hold.
+static bool say_usual(Text *t, double value, int precision) {
+    static const uint64_t TENS[] = { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000 };
+    if (precision < 0 || precision > 10) return false;
+    double scaled = fabs(value) * (double)TENS[precision];
+    if (!(scaled < 4e15) || fabs(value) < 1e-3 || scaled < 10) return false;
+    double whole = nearbyint(scaled);
+    if (fabs(scaled - whole) > 0.5 - scaled * 5e-16) return false;
+    uint64_t number = (uint64_t)whole;
+    int decimals = precision;
+    while (decimals >= 3 && number % 1000 == 0) { number /= 1000; decimals -= 3; }
+    while (decimals > 0 && number % 10 == 0) { number /= 10; decimals--; }
+    uint64_t units = number / TENS[decimals], rest = number % TENS[decimals];
+    char text[40];
+    int at = sizeof text;
+    if (decimals) { for (int i = 0; i < decimals; i++) { text[--at] = (char)('0' + rest % 10); rest /= 10; } text[--at] = '.'; }
+    do { text[--at] = (char)('0' + units % 10); units /= 10; } while (units);
+    if (value < 0) text[--at] = '-';
+    put(t, text + at, sizeof text - (size_t)at);
+    return true;
+}
+
+/// The shortest digits that read back as `value`, which is finite and not 0. Answers how many there are.
+static int shortest_digits(double value, uint8_t digits[20], int32_t *exponent) {
+    // A whole number below 2^53 divided by 10^7 is rounded once, so if that gives the value back its digits are right.
+    // No two numbers of 15 digits or fewer read as the same value, so there are no others as short.
+    double size = fabs(value), whole = nearbyint(size * 1e7);
+    if (!(whole < 1e15) || whole / 1e7 != size) return (int)geos_shortest(value, digits, 20, exponent, 1);
+    uint64_t number = (uint64_t)whole;
+    uint8_t backwards[20];
+    int length = 0, zeros = 0;
+    while (number) { backwards[length++] = (uint8_t)(number % 10); number /= 10; }
+    while (backwards[zeros] == 0) zeros++;
+    for (int i = length; i > zeros; i--) digits[length - i] = backwards[i - 1];
+    *exponent = length - 8;
+    return length - zeros;
+}
+
 /// As GEOS writes a trimmed number: the shortest digits, no more than `precision` of them after the point, in
 /// exponential form if very large or small.
 static void say_trimmed(Text *t, double value, int precision) {
+    if (say_usual(t, value, precision)) return;
     if (isnan(value)) { say(t, "NaN"); return; }
     if (isinf(value)) { say(t, value > 0 ? "Infinity" : "-Infinity"); return; }
     if (value == 0) { say(t, "0"); return; }
     uint8_t digits[20];
     int32_t exponent;
-    int count = (int)geos_shortest(value, digits, sizeof digits, &exponent, 1);
+    int count = shortest_digits(value, digits, &exponent);
     double size = fabs(value);
     char text[64];
     int at = 0;
@@ -723,7 +763,7 @@ static void say_points(Text *t, const Geom *g, const WKTWriter *w, bool z, bool 
         if (m) values[dims++] = g->m ? g->m[i] : NAN;
         for (int d = 0; d < dims; d++) {
             if (d) say(t, " ");
-            if (w->trim) say_trimmed(t, values[d], w->precision < 0 ? 17 : w->precision);
+            if (w->trim) say_trimmed(t, values[d], w->precision < 0 ? 16 : w->precision);
             else say_padded(t, values[d], w->precision < 0 ? 16 : w->precision);
         }
         if (each) say(t, ")");
@@ -994,7 +1034,7 @@ static void say_json_number(Text *t, double value) {
     if (value == 0) { say(t, signbit(value) ? "-0.0" : "0.0"); return; }
     uint8_t digits[20];
     int32_t exponent;
-    int count = (int)geos_shortest(value, digits, sizeof digits, &exponent, 1);
+    int count = shortest_digits(value, digits, &exponent);
     char text[64];
     int at = 0;
     if (value < 0) text[at++] = '-';

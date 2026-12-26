@@ -57,17 +57,37 @@ pub fn area_point_inside(areas: Area) -> Point {
         let high = bounds.max_y
         let points = areas.points[areas.rings[first]..areas.rings[areas.polygons[polygon]]]
         for p in points {
-            if p.y <= middle { low = greater(low, p.y) } else { high = lesser(high, p.y) }
+            // Without branches, for which way they go is a coin toss.
+            let is_low = p.y <= middle
+            low = greater(low, if is_low { p.y } else { low })
+            high = lesser(high, if is_low { high } else { p.y })
         }
         let y = low + (high - low) / 2.0
         places.clear()
+        // Most polygons have two places there, which need no list.
+        let count: u64 = 0
+        let left = 0.0
+        let right = 0.0
         for ring in first..areas.polygons[polygon] {
             for i in areas.rings[ring] + 1..areas.rings[ring + 1] {
                 let a = areas.points[i - 1]
                 let b = areas.points[i]
                 if (a.y > y) == (b.y > y) { continue }
-                places.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x))
+                let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x)
+                count += 1
+                if count == 1 { left = x; continue }
+                if count == 2 { right = x; continue }
+                if count == 3 { places.push(left); places.push(right) }
+                places.push(x)
             }
+        }
+        if count == 2 {
+            let width = std.f64.abs(right - left)
+            if width > widest {
+                widest = width
+                found = Point { x: lesser(left, right) + width / 2.0, y: y }
+            }
+            continue
         }
         places.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
         let at: u64 = 1

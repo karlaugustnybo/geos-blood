@@ -9,7 +9,7 @@ uint64_t geos_interpolate(LAYER_TYPES, double, double *, size_t);
 
 double geos_distance_to_point(LAYER_TYPES, const Box *, size_t, uint32_t, double, double, double, double *, size_t);
 
-enum { DOTS_FEW = 32 };
+enum { DOTS_FEW = 32, FEW_CORNERS = 64 };
 
 static void take_nearer(double distance, const double ends[4], double *nearest, double out[4]) {
     if (distance < *nearest) { *nearest = distance; memcpy(out, ends, 32); }
@@ -70,16 +70,32 @@ API int GEOSPreparedDistance_r(H h, const GEOSPreparedGeometry *a, const Geom *b
     return GEOSDistance_r(h, a->geometry, b, answer);
 }
 
+/// Whether boxes alone tell that a distance is over `limit`. An empty geometry's box is infinitely far from all.
+static inline bool boxes_are_beyond(const Geom *a, const Geom *b, double limit) {
+    if (!is_finite(a) || !is_finite(b)) return false;
+    const Box *p = &a->box, *q = &b->box;
+    return p->min_x - q->max_x > limit || q->min_x - p->max_x > limit || p->min_y - q->max_y > limit || q->min_y - p->max_y > limit;
+}
+
+/// Whether two of the corners are that near, which is quicker to find than the distance.
+static bool corners_are_within(const Geom *a, const Geom *b, double limit) {
+    if (a->type > POLYGON || b->type > POLYGON || a->count > FEW_CORNERS || b->count > FEW_CORNERS) return false;
+    for (uint32_t i = 0; i < a->count; i++) {
+        bool any = false;
+        for (uint32_t j = 0; j < b->count; j++) {
+            double dx = a->xy[2 * i] - b->xy[2 * j], dy = a->xy[2 * i + 1] - b->xy[2 * j + 1];
+            any |= sqrt(dx * dx + dy * dy) <= limit;
+        }
+        if (any) return true;
+    }
+    return false;
+}
+
 API char GEOSDistanceWithin_r(H h, const Geom *a, const Geom *b, double limit) {
+    if (boxes_are_beyond(a, b, limit)) return 0;
     NO_CURVES(h, a, 2); NO_CURVES(h, b, 2);
     if (is_empty(a) || is_empty(b)) return 0;
-    // Boxes can be told apart without looking at anything inside.
-    if (is_finite(a) && is_finite(b)) {
-        Box p = box_of(a), q = box_of(b);
-        double dx = fmax(0, fmax(p.min_x - q.max_x, q.min_x - p.max_x));
-        double dy = fmax(0, fmax(p.min_y - q.max_y, q.min_y - p.max_y));
-        if (dx > limit || dy > limit) return 0;
-    }
+    if (corners_are_within(a, b, limit)) return 1;
     double ends[4], distance = apart(a, b, limit, ends);
     return trapped(h) ? 2 : distance <= limit;
 }

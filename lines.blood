@@ -163,18 +163,31 @@ pub fn snap_line(line: [Point], targets: [Point], tolerance: f64, mut origins: V
     let points = [p for p in line]
     let own = [i for i in 0..count]
     let vertices = Vertices.new(if is_closed { count - 1 } else { count }, points)
+    // A target farther than that from all points, where they are by then, has no part in this.
+    let bounds = BOX_EMPTY
+    for p in line { bounds = box_union(bounds, box_of_segment(p, p)) }
+    let near: Vec<u64> = []
     for target in 0..targets.len() {
+        if !boxes_meet(bounds, box_around(targets[target], tolerance)) { continue }
+        near.push(target)
         if vertices.nearest(points, targets[target], tolerance) is .Some(leaf) {
             let i = vertices.items[leaf]
             points[i] = targets[target]
+            bounds = box_union(bounds, box_of_segment(points[i], points[i]))
             own[i] = count + target
             box_tree_grow(vertices.items.len(), leaf, box_of_segment(points[i], points[i]), mut vertices.boxes)
         }
     }
     if is_closed { own[count - 1] = own[0]; points[count - 1] = points[0] }
-    if count < 2 { for origin in own { origins.push(origin) }; return }
+    if count < 2 || near.is_empty() { for origin in own { origins.push(origin) }; return }
+    // Often no edge is near a target, and then none is parted.
+    let skipped: u64 = 0
+    if count <= SHORT_LINE {
+        while skipped < near.len() && !takes_in(points, targets[near[skipped]], tolerance) { skipped += 1 }
+        if skipped == near.len() { for origin in own { origins.push(origin) }; return }
+    }
     let edges = EdgeChains.new(points, own)
-    for target in 0..targets.len() { edges.take_in(targets[target], count + target, tolerance) }
+    for target in near[skipped..near.len()] { edges.take_in(targets[target], count + target, tolerance) }
     let at: u64 = 0
     while true {
         origins.push(edges.origins[at])
@@ -182,6 +195,22 @@ pub fn snap_line(line: [Point], targets: [Point], tolerance: f64, mut origins: V
         at = edges.next[at]
     }
 }
+
+/// So few points are read one by one.
+const SHORT_LINE: u64 = 16
+
+/// Whether a point goes into an edge of a line: it is near enough to one, and not at a vertex.
+priv fn takes_in(line: [Point], p: Point, tolerance: f64) -> bool {
+    let least = std.f64.INFINITY
+    for i in 1..line.len() {
+        if line[i - 1] == p || line[i] == p { return false }
+        least = lesser(least, segment_distance(p, line[i - 1], line[i]))
+    }
+    least <= tolerance
+}
+
+@inline
+priv fn box_around(p: Point, reach: f64) -> Box { Box { min_x: p.x - reach, min_y: p.y - reach, max_x: p.x + reach, max_y: p.y + reach } }
 
 /// A tree over the places that vertices have or have had.
 priv struct Vertices {
@@ -201,7 +230,16 @@ priv fn Vertices.nearest(vertices: Vertices, points: [Point], p: Point, toleranc
     let tree = BoxTree.view_of(vertices.boxes, vertices.items)
     let least = tolerance
     let nearest: Option<u64> = .None
-    let cursor = tree.cursor(Box { min_x: p.x - tolerance, min_y: p.y - tolerance, max_x: p.x + tolerance, max_y: p.y + tolerance })
+    if tree.items.len() <= SHORT_LINE {
+        // The leaves of so few are in order.
+        for i in 0..tree.items.len() {
+            if points[i] == p { return .None }
+            let distance = distance_of(p, points[i])
+            if distance < least || (distance == least && nearest is .None) { least = distance; nearest = .Some(i) }
+        }
+        return nearest
+    }
+    let cursor = tree.cursor(box_around(p, tolerance))
     while true {
         let leaf = tree.next(mut cursor)
         if leaf == tree.items.len() { break }
@@ -243,7 +281,7 @@ priv fn EdgeChains.new(points: [Point], origins: [u64]) -> EdgeChains {
 
 /// Put a point into the edge nearest to it, unless it is at a vertex or none is near enough.
 priv fn EdgeChains.take_in(mut edges: EdgeChains, p: Point, origin: u64, tolerance: f64) {
-    let near = Box { min_x: p.x - tolerance, min_y: p.y - tolerance, max_x: p.x + tolerance, max_y: p.y + tolerance }
+    let near = box_around(p, tolerance)
     let least = tolerance
     let found: Option<(u64, u64)> = .None
     let chain: u64 = 0
