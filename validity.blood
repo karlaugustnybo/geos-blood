@@ -22,24 +22,41 @@ pub enum Validity {
 /// The first rule found broken. Exact, and the full set of rules. The offsets must be a valid layout. `room`
 /// is only room to work in.
 pub fn validity(points: [Point], rings: [u64], polygons: [u64], mut room: IndexRoom) -> Validity {
+    let place = Point { x: 0.0, y: 0.0 }
+    validity_at(points, rings, polygons, false, mut room, mut place)
+}
+
+/// The same, and in `place` where it is broken. With `allows_self_touch`, a shell may touch itself so that it goes
+/// around a hole.
+pub fn validity_at(
+    points: [Point], rings: [u64], polygons: [u64], allows_self_touch: bool, mut room: IndexRoom, mut place: Point
+) -> Validity {
     if polygons.len() < 2 { return .Valid }
     let ring_first = polygons[0]
     let ring_end = polygons[polygons.len() - 1]
     for ring in ring_first..ring_end {
-        let fault = ring_fault(points[rings[ring]..rings[ring + 1]])
+        let fault = ring_fault(points[rings[ring]..rings[ring + 1]], mut place)
         if fault != .Valid { return fault }
     }
     if ring_end == ring_first + 1 && ring_is_convex(points[rings[ring_first]..rings[ring_end]]) { return .Valid }
     // Nothing here asks for the bounds.
     if edge_count(rings, polygons) < INDEXED_EDGES_MIN {
-        return arrangement_fault(Area.new(points, rings, polygons, BOX_ALL, room.boxes[0..0], room.items[0..0]))
+        return arrangement_fault(Area.new(points, rings, polygons, BOX_ALL, room.boxes[0..0], room.items[0..0]), allows_self_touch, mut place)
     }
     room.index(points, rings, polygons)
-    arrangement_fault(Area.new(points, rings, polygons, BOX_ALL, room.boxes, room.items))
+    arrangement_fault(Area.new(points, rings, polygons, BOX_ALL, room.boxes, room.items), allows_self_touch, mut place)
 }
 
-priv fn ring_fault(ring: [Point]) -> Validity {
-    if !are_finite(ring) { return .NotFinite }
+priv fn ring_fault(ring: [Point], mut place: Point) -> Validity {
+    if !are_finite(ring) {
+        for p in ring {
+            if (p.x - p.x) + (p.y - p.y) == 0.0 { continue }
+            place = p
+            break
+        }
+        return .NotFinite
+    }
+    place = ring[0]
     if ring[0] != ring[ring.len() - 1] { return .RingNotClosed }
     let steps: u64 = 0
     for i in 1..ring.len() {
@@ -95,7 +112,7 @@ priv struct RingFacts {
     polygon: Vec<u64>
 }
 
-priv fn arrangement_fault(area: Area) -> Validity {
+priv fn arrangement_fault(area: Area, allows_self_touch: bool, mut place: Point) -> Validity {
     let facts = RingFacts { first: area.polygons[0], polygon: [] }
     let (ring_first, ring_end) = area.ring_range()
     if ring_end - ring_first > 1 {
@@ -103,12 +120,21 @@ priv fn arrangement_fault(area: Area) -> Validity {
             for _ in area.polygons[polygon - 1]..area.polygons[polygon] { facts.polygon.push(polygon) }
         }
     }
-    let touches: Vec<RingTouch> = []
+    let touches = Touches { list: [], place: place, allows_self_touch: allows_self_touch }
     let fault = edges_fault(area, facts, mut touches)
+    place = touches.place
     if fault != .Valid || facts.polygon.len() == 0 { return fault }
-    let nesting = nesting_fault(area, facts)
+    let nesting = nesting_fault(area, facts, mut place)
     if nesting != .Valid { return nesting }
-    if has_circle(mut touches, facts.polygon.len()) { .InteriorDisconnected } else { .Valid }
+    if has_circle(mut touches.list, facts.polygon.len(), mut place) { .InteriorDisconnected } else { .Valid }
+}
+
+/// What comparing edges finds.
+priv struct Touches {
+    list: Vec<RingTouch>
+    /// Where the fault is, if there is one.
+    place: Point
+    allows_self_touch: bool
 }
 
 /// Ring number `ring`, counted from the first, meets another ring of its polygon at `point`.
@@ -120,7 +146,7 @@ priv struct RingTouch {
 }
 
 /// Compare every pair of edges whose boxes meet, and collect where rings of one polygon touch.
-priv fn edges_fault(area: Area, facts: RingFacts, mut touches: Vec<RingTouch>) -> Validity {
+priv fn edges_fault(area: Area, facts: RingFacts, mut touches: Touches) -> Validity {
     if area.tree.items.len() > 0 { return indexed_edges_fault(area, facts, mut touches) }
     let cursor = area.cursor(BOX_ALL)
     while area.next(mut cursor) is .Some(run) {
@@ -145,7 +171,7 @@ priv struct NodePair {
 }
 
 /// `edges_fault` with an index: compare its tree with itself, from the root down.
-priv fn indexed_edges_fault(area: Area, facts: RingFacts, mut touches: Vec<RingTouch>) -> Validity {
+priv fn indexed_edges_fault(area: Area, facts: RingFacts, mut touches: Touches) -> Validity {
     let tree = area.tree
     assert tree.level_count > 1
     // Depth first, so never more than 64 pairs for each level.
@@ -184,7 +210,7 @@ priv fn indexed_edges_fault(area: Area, facts: RingFacts, mut touches: Vec<RingT
 }
 
 /// Compare the edges of two runs.
-priv fn runs_fault(area: Area, facts: RingFacts, run: Run, other: Run, mut touches: Vec<RingTouch>) -> Validity {
+priv fn runs_fault(area: Area, facts: RingFacts, run: Run, other: Run, mut touches: Touches) -> Validity {
     let near = box_common(run.bounds, other.bounds)
     let edges = area.edges_near(run, near)
     let other_edges = if edges == 0 { 0u64 } else { area.edges_near(other, near) }
@@ -200,7 +226,7 @@ priv fn runs_fault(area: Area, facts: RingFacts, run: Run, other: Run, mut touch
 
 /// Compare the edges of a run with each other. Those of a stretch that goes strictly left, right, up or down
 /// all the way meet only where one follows another, so they are left out.
-priv fn run_fault(area: Area, facts: RingFacts, run: Run, mut touches: Vec<RingTouch>) -> Validity {
+priv fn run_fault(area: Area, facts: RingFacts, run: Run, mut touches: Touches) -> Validity {
     let part = area.points[run.start..run.end + 1]
     // For each direction, one bit for each edge that does not go there.
     let not_right: u64 = 0
@@ -235,7 +261,7 @@ priv fn run_fault(area: Area, facts: RingFacts, run: Run, mut touches: Vec<RingT
 /// Compare edge `i` of `run` with those edges of `other` that have a bit in `other_edges`.
 @inline
 priv fn edge_fault(
-    area: Area, facts: RingFacts, run: Run, i: u64, other: Run, other_edges: u64, mut touches: Vec<RingTouch>
+    area: Area, facts: RingFacts, run: Run, i: u64, other: Run, other_edges: u64, mut touches: Touches
 ) -> Validity {
     let a = area.points[i]
     let b = area.points[i + 1]
@@ -258,7 +284,7 @@ priv fn edge_fault(
 
 /// What is wrong with how edge `i` meets edge `j`, which comes later if they are of one ring.
 priv fn pair_fault(
-    area: Area, facts: RingFacts, ring: u64, i: u64, other_ring: u64, j: u64, mut touches: Vec<RingTouch>
+    area: Area, facts: RingFacts, ring: u64, i: u64, other_ring: u64, j: u64, mut touches: Touches
 ) -> Validity {
     let a = area.points[i]
     let b = area.points[i + 1]
@@ -266,14 +292,30 @@ priv fn pair_fault(
     let d = area.points[j + 1]
     let contact = segment_contact(a, b, c, d)
     if contact == .Apart { return .Valid }
-    if contact == .Cross || shares_stretch(a, b, c, d) { return .SelfIntersection }
+    if contact == .Cross {
+        touches.place = crossing_point(a, b, c, d)
+        return .SelfIntersection
+    }
     let p = if on_segment(a, c, d) { a } else if on_segment(b, c, d) { b } else if on_segment(c, a, b) { c } else { d }
-    if other_ring == ring { return if are_neighbours(area, ring, i, j, p) { .Valid } else { .RingSelfTouch } }
+    touches.place = p
+    if shares_stretch(a, b, c, d) { return .SelfIntersection }
+    if other_ring == ring {
+        if are_neighbours(area, ring, i, j, p) { return .Valid }
+        if rings_cross_at(area, p, ring, i, ring, j) { return .SelfIntersection }
+        if !touches.allows_self_touch { return .RingSelfTouch }
+        // The passages must have the outside between them, or the interior is cut in two.
+        let (before, after) = around(area, ring, i, p)
+        let (other_before, _) = around(area, ring, j, p)
+        let start = area.rings[ring]
+        let end = area.rings[ring + 1] - 1
+        let is_inside = if ring_is_ccw(area.points, start, end) { turns_before(p, after, other_before, before) } else { turns_before(p, before, other_before, after) }
+        return if is_inside { .InteriorDisconnected } else { .Valid }
+    }
     if rings_cross_at(area, p, ring, i, other_ring, j) { return .SelfIntersection }
     let polygon = facts.polygon[ring - facts.first]
     if polygon == facts.polygon[other_ring - facts.first] {
-        touches.push(RingTouch { polygon: polygon, point: p, ring: ring - facts.first })
-        touches.push(RingTouch { polygon: polygon, point: p, ring: other_ring - facts.first })
+        touches.list.push(RingTouch { polygon: polygon, point: p, ring: ring - facts.first })
+        touches.list.push(RingTouch { polygon: polygon, point: p, ring: other_ring - facts.first })
     }
     .Valid
 }
@@ -323,7 +365,7 @@ priv fn rings_cross_at(area: Area, p: Point, first: u64, i: u64, second: u64, j:
 }
 
 /// Check that holes are in their own shell and nothing else of it, and that no shell is in another polygon.
-priv fn nesting_fault(area: Area, facts: RingFacts) -> Validity {
+priv fn nesting_fault(area: Area, facts: RingFacts, mut place: Point) -> Validity {
     let ring_count = facts.polygon.len()
     let ring_boxes = [box_of_points(area.points, area.rings[facts.first + i], area.rings[facts.first + i + 1] - 1) for i in 0..ring_count]
     let numbers = [i for i in 0..ring_count]
@@ -337,6 +379,7 @@ priv fn nesting_fault(area: Area, facts: RingFacts) -> Validity {
         let polygon = facts.polygon[ring]
         let shell = area.polygons[polygon - 1] - facts.first
         let in_own_shell = false
+        place = area.points[area.rings[facts.first + ring]]
         let at: u64 = 0
         while at < around_ring.len() {
             // The rings of one polygon stand together, its shell first.
@@ -432,7 +475,7 @@ priv fn is_through(through: [u64], other: u64) -> bool {
 
 /// Whether rings of one polygon and the points where they touch form a circle. A point where many rings
 /// meet is no circle by itself.
-priv fn has_circle(mut touches: Vec<RingTouch>, ring_count: u64) -> bool {
+priv fn has_circle(mut touches: Vec<RingTouch>, ring_count: u64, mut place: Point) -> bool {
     touches.sort_by({ (a: RingTouch, b: RingTouch) -> Ordering => compare_touches(a, b) })
     let parents = [i for i in 0..ring_count]
     for i in 0..touches.len() {
@@ -441,7 +484,10 @@ priv fn has_circle(mut touches: Vec<RingTouch>, ring_count: u64) -> bool {
         if is_new_point { parents.push(parents.len()) } else if touches[i - 1].ring == touch.ring { continue }
         let point_root = root_of(mut parents, parents.len() - 1)
         let ring_root = root_of(mut parents, touch.ring)
-        if point_root == ring_root { return true }
+        if point_root == ring_root {
+            place = touch.point
+            return true
+        }
         parents[ring_root] = point_root
     }
     false

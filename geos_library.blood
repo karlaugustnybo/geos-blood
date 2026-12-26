@@ -346,3 +346,48 @@ pub fn overlay(
 priv fn give_parts(to: u64, parts: geometry.Parts) needs { Taker } {
     Taker.give(to, parts.dots, parts.line_points, parts.lines, parts.areas.points, parts.areas.rings, parts.areas.polygons)
 }
+
+/// 0 for a trap, 1 for a valid geometry, or else one more than the number of a geometry.Validity, and in `place` where.
+@export("geos_validity")
+pub fn validity_of(
+    points: [geometry.Point], rings: [u64], polygons: [u64], boxes: [geometry.Box], items: [u64], allows_self_touch: u32, mut place: [f64]
+) -> u64 {
+    let found = geometry.Point { x: 0.0, y: 0.0 }
+    let fault = geometry.validity_at(points, rings, polygons, allows_self_touch != 0, mut geometry.IndexRoom.new(), mut found)
+    place[0] = found.x
+    place[1] = found.y
+    1 + (match fault {
+        .Valid => 0u64
+        .NotFinite => 1
+        .RingNotClosed => 2
+        .RingTooShort => 3
+        .SelfIntersection => 4
+        .RingSelfTouch => 5
+        .HoleOutsideShell => 6
+        .HolesNested => 7
+        .ShellsNested => 8
+        .InteriorDisconnected => 9
+    })
+}
+
+/// Give the places where lines and rings are not simple to `to`, or the first one found. Answers one more than their number.
+@export("geos_not_simple")
+pub fn not_simple(
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    wants_all: u32, to: u64
+) -> u64 {
+    let found: Vec<geometry.Point> = []
+    let all = geometry.BOX_ALL
+    geometry.find_not_simple(
+        geometry.Area.new(line_points, line_rings, line_polygons, all, line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, all, area_boxes, area_items), wants_all != 0, mut found
+    )
+    if to != 0 && found.len() > 0 {
+        let parts = geometry.Parts.new()
+        std.mem.swap(mut parts.dots, mut found)
+        provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+        return 1 + parts.dots.len()
+    }
+    1 + found.len()
+}

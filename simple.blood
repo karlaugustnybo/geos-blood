@@ -1,0 +1,78 @@
+// Whether lines are simple: they meet themselves and each other nowhere but at the ends of both, and not at the ends
+// of one that is closed.
+namespace geometry
+
+@derive(Copy)
+priv struct LineEnd {
+    p: Point
+    is_closed: bool
+}
+
+/// Add the places where lines are not simple to `found`, or one of them unless `wants_all`. Rings of polygons are
+/// looked at each by itself.
+pub fn find_not_simple(lines: Area, areas: Area, wants_all: bool, mut found: Vec<Point>) {
+    let none = Weight { a: 0, b: 0, lines: 1 }
+    let (line_first, line_end) = lines.ring_range()
+    let strands = Strands.new()
+    let ends: Vec<LineEnd> = []
+    for line in line_first..line_end {
+        let part = lines.points[lines.rings[line]..lines.rings[line + 1]]
+        let is_closed = part.len() > 1 && part[0] == part[part.len() - 1]
+        let before = strands.list.len()
+        strands.add(part, false, none)
+        if strands.list.len() == before { continue }
+        ends.push(LineEnd { p: part[0], is_closed: is_closed })
+        if !is_closed { ends.push(LineEnd { p: part[part.len() - 1], is_closed: false }) }
+    }
+    find_inner_meetings(strands, wants_all, mut found)
+    if found.len() > 0 && !wants_all { return }
+    if ends.len() > 1 { find_closed_ends(mut ends, wants_all, mut found) }
+    let (ring_first, ring_end) = areas.ring_range()
+    for ring in ring_first..ring_end {
+        if found.len() > 0 && !wants_all { return }
+        let alone = Strands.new()
+        alone.add(areas.points[areas.rings[ring]..areas.rings[ring + 1]], true, none)
+        find_inner_meetings(alone, wants_all, mut found)
+    }
+}
+
+priv fn find_inner_meetings(strands: Strands, wants_all: bool, mut found: Vec<Point>) {
+    let no_spots = Spots.new(0.0)
+    let cuts = find_cuts(strands, StrandIndex.new(strands, 0.0), 0.0, mut no_spots)
+    if !cuts.is_new && !cuts.is_rounded && !cuts.has_doubles { return }
+    for cut in cuts.inside {
+        found.push(cut.point)
+        if !wants_all { return }
+    }
+    for strand in strands.list {
+        let first = if strand.is_ring { strand.start } else { strand.start + 1 }
+        for i in first..strand.end {
+            if !cuts.is_at(i) { continue }
+            found.push(strands.points[i])
+            if !wants_all { return }
+        }
+    }
+    // A crossing that was rounded to the end of both edges, or the same line twice.
+    if found.len() == 0 { found.push(strands.points[0]) }
+}
+
+/// Find ends of closed lines where another line ends too.
+priv fn find_closed_ends(mut ends: Vec<LineEnd>, wants_all: bool, mut found: Vec<Point>) {
+    ends.sort_by({ (a: LineEnd, b: LineEnd) -> Ordering =>
+        if a.p.x < b.p.x { .Less } else if a.p.x > b.p.x { .Greater } else if a.p.y < b.p.y { .Less } else if a.p.y > b.p.y { .Greater } else { .Equal }
+    })
+    let start: u64 = 0
+    while start < ends.len() {
+        let end = start + 1
+        let has_closed = ends[start].is_closed
+        while end < ends.len() && ends[end].p == ends[start].p {
+            if ends[end].is_closed { has_closed = true }
+            end += 1
+        }
+        if has_closed && end > start + 1 {
+            found.push(ends[start].p)
+            if !wants_all { return }
+        }
+        start = end
+    }
+}

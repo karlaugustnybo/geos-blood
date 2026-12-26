@@ -1,14 +1,12 @@
 // Union, intersection and difference.
 #include "geos.h"
+#include "answer.h"
 
 uint64_t geos_overlay(LAYER_TYPES, LAYER_TYPES, LAYER_TYPES, LAYER_TYPES, uint64_t operation, uint64_t to);
 uint64_t geos_part_at(SHAPE_TYPES, double x, double y);
 
 enum { INTERSECTION, UNION, DIFFERENCE, EITHER };
 enum { EXTERIOR = 2 };
-
-/// What Blood answers, as geometries.
-typedef struct { Bag areas, lines, dots; } Answer;
 
 void geos_give(
     uint64_t to, const Point *dots, size_t dot_count, const Point *line_points, size_t line_point_count,
@@ -41,31 +39,6 @@ void geos_give(
         memcpy(g->xy, dots + d, sizeof(Point));
         bag_add(&answer->dots, g);
     }
-}
-
-/// Points seen before, for leaving out repeats.
-typedef struct { Point *slots; bool *used; size_t mask; } Seen;
-
-static Seen seen_new(size_t count) {
-    size_t size = 16;
-    while (size < 2 * count) size *= 2;
-    Seen seen = { room(size * sizeof(Point)), calloc(size, 1), size - 1 };
-    if (!seen.used) abort();
-    return seen;
-}
-static void seen_drop(Seen *seen) { free(seen->slots); free(seen->used); }
-
-/// Whether the point is new. It is no longer.
-static bool seen_add(Seen *seen, Point p) {
-    uint64_t x, y;
-    double px = p.x + 0.0, py = p.y + 0.0;
-    memcpy(&x, &px, 8); memcpy(&y, &py, 8);
-    uint64_t mixed = x * 0x9e3779b97f4a7c15u ^ y * 0xc2b2ae3d27d4eb4fu;
-    size_t at = ((mixed ^ mixed >> 29) * 0xbf58476d1ce4e5b9u >> 32) & seen->mask;
-    for (; seen->used[at]; at = (at + 1) & seen->mask) if (seen->slots[at].x == p.x && seen->slots[at].y == p.y) return false;
-    seen->used[at] = true;
-    seen->slots[at] = p;
-    return true;
 }
 
 static bool has_more_than_dots(const Shape *s) { return s->lines.point_count || s->areas.point_count; }

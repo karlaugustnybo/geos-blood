@@ -139,6 +139,8 @@ pub struct Cuts {
     pub is_risky: bool
     /// Whether there is a node where no strand ends.
     pub is_new: bool
+    /// Whether two edges are the same.
+    pub has_doubles: bool
 }
 
 @inline
@@ -152,7 +154,7 @@ priv fn Cuts.set(mut cuts: Cuts, i: u64) { cuts.at_points[i / 64] = cuts.at_poin
 pub fn find_cuts(strands: Strands, index: StrandIndex, tolerance: f64, mut spots: Spots) -> Cuts {
     let cuts = Cuts {
         at_points: Vec.filled<u64>(strands.points.len() / 64 + 1, 0), inside: []
-        is_rounded: false, is_risky: false, is_new: false
+        is_rounded: false, is_risky: false, is_new: false, has_doubles: false
     }
     for strand in strands.list {
         if strand.is_ring { continue }
@@ -384,6 +386,9 @@ priv fn Finder.compare_near(finder: Finder, strand: u64, i: u64, other: u64, j: 
     let points = finder.points
     let contact = segment_contact(points[i], points[i + 1], points[j], points[j + 1])
     if contact == .Apart && finder.tolerance == 0.0 && cuts.is_risky { return }
+    let is_forward = points[i] == points[j] && points[i + 1] == points[j + 1]
+    let is_backward = points[i] == points[j + 1] && points[i + 1] == points[j]
+    if is_forward || is_backward { cuts.has_doubles = true }
     let near = 4.0 * finder.slack
     let touches = false
     for end in 0u64..2 {
