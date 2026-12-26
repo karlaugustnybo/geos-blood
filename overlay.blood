@@ -10,8 +10,8 @@ pub struct Depth {
 
 /// A half-edge is a piece as seen from one end: twice its number, and one more if from where it ends.
 @derive(Copy)
-priv struct Spoke {
-    half: u64
+pub struct Spoke {
+    pub half: u64
     /// The next point on it.
     target: Point
 }
@@ -19,9 +19,9 @@ priv struct Spoke {
 pub struct Graph {
     pub network: Network
     /// The half-edges at node n, counterclockwise from the x axis, are spokes[fans[n]..fan_ends[n]].
-    fans: Vec<u64>
-    fan_ends: Vec<u64>
-    spokes: Vec<Spoke>
+    pub fans: Vec<u64>
+    pub fan_ends: Vec<u64>
+    pub spokes: Vec<Spoke>
     /// Where each half-edge is in `spokes`, or NO_ENTRY if its piece fell away.
     places: Vec<u64>
     /// How deep the right side of each piece is, looking along it.

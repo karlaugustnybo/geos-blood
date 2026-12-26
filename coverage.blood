@@ -1,0 +1,141 @@
+// Areas and lines that share whole edges, and meet nowhere else but at points: a coverage.
+namespace geometry
+
+/// Which edges of the strands stay: of lines the first of those that are the same, of areas those that have no
+/// other. False if two areas are on the same side of an edge.
+/// A slot has twice the number of an edge, and one more if its area is on its left.
+priv fn find_unshared(strands: Strands, mut is_kept: Vec<bool>) -> bool {
+    let size: u64 = 16
+    while size < 2 * strands.points.len() { size *= 2 }
+    let slots = Vec.filled<u64>(size, NO_ENTRY)
+    let mask = size - 1
+    for strand in strands.list {
+        let is_left = strand.weight.a > 0
+        for i in strand.start..strand.end {
+            let p = strands.points[i]
+            let q = strands.points[i + 1]
+            let slot = (mixed_bits(p.x, p.y) + mixed_bits(q.x, q.y)) & mask
+            while true {
+                if slots[slot] == NO_ENTRY {
+                    slots[slot] = 2 * i + (if is_left { 1u64 } else { 0u64 })
+                    is_kept[i] = true
+                    break
+                }
+                let found = slots[slot] / 2
+                let is_same = strands.points[found] == p && strands.points[found + 1] == q
+                if is_same || (strands.points[found] == q && strands.points[found + 1] == p) {
+                    if strand.weight.lines != 0 { break }
+                    // The other one must have its area on the other side.
+                    if is_same == ((slots[slot] % 2 == 1) == is_left) || !is_kept[found] { return false }
+                    is_kept[found] = false
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+    }
+    true
+}
+
+/// The runs of edges that are kept, as strands of their own. Every area is on the right of its edges.
+priv fn kept_runs(strands: Strands, is_kept: [bool]) -> Strands {
+    let runs = Strands { points: Vec.with_capacity<Point>(strands.points.len()), list: [] }
+    for strand in strands.list {
+        let count = strand.end - strand.start
+        let gone = strand.start
+        while gone < strand.end && is_kept[gone] { gone += 1 }
+        if gone == strand.end {
+            runs.add(strands.points[strand.start..strand.end + 1], strand.is_ring, strand.weight)
+            continue
+        }
+        // A ring is gone through from the first edge that is gone, a line from its start.
+        let first = if strand.is_ring { gone - strand.start } else { 0u64 }
+        let start = runs.points.len()
+        for step in 0..count {
+            let i = strand.start + (first + step) % count
+            if is_kept[i] {
+                if runs.points.len() == start { runs.points.push(strands.points[i]) }
+                runs.points.push(strands.points[i + 1])
+            }
+            if (!is_kept[i] || step + 1 == count) && runs.points.len() > start {
+                runs.list.push(Strand { start: start, end: runs.points.len() - 1, is_ring: false, weight: strand.weight })
+                start = runs.points.len()
+            }
+        }
+    }
+    runs
+}
+
+/// Nodes at the ends of strands, and at points that are on them more than once.
+priv fn cuts_at_shared_points(strands: Strands) -> Cuts {
+    let cuts = Cuts {
+        at_points: Vec.filled<u64>(strands.points.len() / 64 + 1, 0), inside: []
+        is_rounded: false, is_risky: false, is_new: false, has_doubles: false
+    }
+    let numbers = NodeNumbers.new(strands.points.len())
+    let nodes: Vec<Point> = Vec.with_capacity<Point>(strands.points.len())
+    let number_of = Vec.filled<u64>(strands.points.len(), 0)
+    let visits = Vec.filled<u32>(strands.points.len(), 0)
+    for strand in strands.list {
+        for i in strand.start..(if strand.is_ring { strand.end } else { strand.end + 1 }) {
+            let number = numbers.number(mut nodes, strands.points[i])
+            number_of[i] = number
+            visits[number] += if !strand.is_ring && (i == strand.start || i == strand.end) { 2 } else { 1 }
+        }
+    }
+    for strand in strands.list {
+        for i in strand.start..(if strand.is_ring { strand.end } else { strand.end + 1 }) {
+            if visits[number_of[i]] > 1 { cuts.at_points[i / 64] |= 1u64 << (i % 64) }
+        }
+    }
+    cuts
+}
+
+@inline
+priv fn right_of(weight: Weight) -> Depth { Depth { a: if weight.a < 0 { 1 } else { 0 }, b: 0 } }
+
+/// Whether areas and what is outside take turns around every node.
+priv fn Graph.takes_turns(graph: Graph) -> bool {
+    for node in 0..graph.network.nodes.len() {
+        let first = graph.fans[node]
+        let end = graph.fan_ends[node]
+        if first == end { continue }
+        let last = graph.spokes[end - 1].half
+        for spoke in graph.spokes[first..end] {
+            // To the left of the last one is what is to the right of this one.
+            let before = if last % 2 == 0 { graph.left(last / 2) } else { graph.right[last / 2] }
+            let after = if spoke.half % 2 == 0 { graph.right[spoke.half / 2] } else { graph.left(spoke.half / 2) }
+            if before != after { return false }
+            last = spoke.half
+        }
+    }
+    true
+}
+
+/// All areas or all lines as one, lines as the edges that are in them. `.NotValid` if areas have the same edge on the same side, or cross at a point that they share.
+pub fn coverage_union(lines: Area, areas: Area, mut parts: Parts) -> Outcome {
+    let whole = Strands.new()
+    whole.points.reserve(lines.points.len() + areas.points.len())
+    whole.add_shape(lines, areas, false, false)
+    let is_kept = Vec.filled<bool>(whole.points.len(), false)
+    if !find_unshared(whole, mut is_kept) { return .NotValid }
+    if lines.points.len() > 0 {
+        for i in 0..is_kept.len() {
+            if !is_kept[i] { continue }
+            append_points(mut parts.line_points, whole.points[i..i + 2])
+            parts.lines.push(parts.line_points.len())
+        }
+        return .Done
+    }
+    let strands = kept_runs(whole, is_kept)
+    let graph = Graph.new(strands, cut_strands(strands, cuts_at_shared_points(strands)))
+    if graph.is_broken { return .NotValid }
+    for number in 0..graph.right.len() { graph.right[number] = right_of(graph.network.list[number].weight) }
+    for number in graph.network.whole_rings {
+        let strand = strands.list[number]
+        graph.ring_right.push(right_of(strand.weight))
+        graph.ring_is_ccw.push(ring_is_ccw(strands.points, strand.start, strand.end))
+    }
+    if !graph.takes_turns() { return .NotValid }
+    if graph.take(strands, .Union, true, mut parts) == .Done { .Done } else { .NotValid }
+}

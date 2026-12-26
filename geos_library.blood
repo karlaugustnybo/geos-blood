@@ -662,3 +662,17 @@ pub fn side(three: [geometry.Point]) -> u64 { (2 - geometry.orientation(three[0]
 /// The place along a Hilbert curve through a square of 65,536 cells a side.
 @export("geos_hilbert")
 pub fn hilbert_place(column: u64, row: u64) -> u64 { geometry.hilbert(column, row) }
+
+/// The union of a coverage. Answers 0 for a trap, 1 when done, and 3 if it is none.
+@export("geos_coverage_union")
+pub fn union_of_coverage(
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64], to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    let lines = geometry.Area.new(line_points, line_rings, line_polygons, geometry.BOX_ALL, line_boxes, line_items)
+    let areas = geometry.Area.new(area_points, area_rings, area_polygons, geometry.BOX_ALL, area_boxes, area_items)
+    if geometry.coverage_union(lines, areas, mut parts) != .Done { return 3 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}

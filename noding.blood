@@ -574,7 +574,7 @@ pub struct NodeNumbers {
 
 /// Adding zero makes -0 into 0.
 @inline
-priv fn mixed_bits(x: f64, y: f64) -> u64 {
+pub fn mixed_bits(x: f64, y: f64) -> u64 {
     let mixed = (x + 0.0).to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y + 0.0).to_bits().wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
     (mixed ^ (mixed >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 32
 }
