@@ -63,11 +63,11 @@ extern void geometry_validity(const geometry_Point *points_ptr, size_t points_le
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this
    thread's trap record. */
-extern int32_t blood_rt_thread_enter(void);
-extern void blood_rt_thread_leave(void);
-extern int32_t blood_rt_last_trap_code(void);
-extern const char *blood_rt_last_trap_msg(void);
-extern int32_t blood_rt_cdylib_last_trap(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+extern const char *blood_last_trap_msg(void);
+extern int32_t blood_cdylib_last_trap(void);
 
 #ifdef __cplusplus
 }

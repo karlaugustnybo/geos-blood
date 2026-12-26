@@ -111,7 +111,7 @@ the interpreter, and the library keeps nothing between calls. So several threads
 
 From C, call `geometry_index` first, or only `geometry_relate_shells` for a single pair of polygons without holes. The
 comments in `library.blood` say what each function takes. A call that traps returns 0 or nothing, and
-`blood_rt_last_trap_code()` tells it apart.
+`blood_last_trap_code()` tells it apart.
 
 ### Input
 

@@ -18,7 +18,7 @@ LIBRARY.geometry_index.restype = ctypes.c_bool
 LIBRARY.geometry_relate_shells.restype = ctypes.c_uint8
 LIBRARY.geometry_tree_size.restype = ctypes.c_uint64
 LIBRARY.geometry_tree_query.restype = ctypes.c_uint64
-LIBRARY.blood_rt_last_trap_msg.restype = ctypes.c_char_p
+LIBRARY.blood_last_trap_msg.restype = ctypes.c_char_p
 # A slice is a pointer and a length, and everything else is a u64 too: all words that are passed alike. Plain
 # ints are taken fastest as pointers.
 for _name, _slices, _numbers in (("index", 8, 1), ("area", 5, 0), ("locate", 10, 1), ("relate", 19, 1), ("tree_size", 0, 1),
@@ -50,9 +50,9 @@ def call(name: str, *arguments):
         else:
             passed.append(argument)
     answer = getattr(LIBRARY, name)(*passed)
-    code = LIBRARY.blood_rt_last_trap_code()
+    code = LIBRARY.blood_last_trap_code()
     if code != 0:
-        raise RuntimeError(f"{name} trapped with code {code}: {LIBRARY.blood_rt_last_trap_msg() or b''!r}")
+        raise RuntimeError(f"{name} trapped with code {code}: {LIBRARY.blood_last_trap_msg() or b''!r}")
     return answer
 
 
@@ -186,7 +186,7 @@ def relate_one(relation: str, a, b) -> bool:
         if answer == 1 or answer == 2:
             return answer == 2
         if answer == 0:
-            raise RuntimeError(f"geometry_relate_shells trapped: {LIBRARY.blood_rt_last_trap_msg() or b''!r}")
+            raise RuntimeError(f"geometry_relate_shells trapped: {LIBRARY.blood_last_trap_msg() or b''!r}")
     return bool(relate(relation, Collection(a), Collection(b), [0], [0])[0])  # One of them has a hole or parts.
 
 

@@ -4,8 +4,8 @@
 
 const Box BOX_NONE = { INFINITY, INFINITY, -INFINITY, -INFINITY };
 
-uint32_t blood_rt_last_trap_code(void);
-const char *blood_rt_last_trap_msg(void);
+uint32_t blood_last_trap_code(void);
+const char *blood_last_trap_msg(void);
 size_t geos_index_items(const uint64_t *rings, size_t, const uint64_t *polygons, size_t);
 size_t geos_tree_size(uint64_t count);
 void geos_index_build(const double *, size_t, const uint64_t *, size_t, const uint64_t *, size_t, Box *, size_t, uint64_t *, size_t);
@@ -65,9 +65,9 @@ uint64_t unless_stopped(H h, uint64_t done) {
 
 bool trapped(H h) {
     if (was_stopped) { was_stopped = false; return true; }
-    uint32_t code = blood_rt_last_trap_code();
+    uint32_t code = blood_last_trap_code();
     if (code == 0) return false;
-    const char *message = blood_rt_last_trap_msg();
+    const char *message = blood_last_trap_msg();
     fail(h, "AssertionFailedException: %s (trap %u)", message ? message : "", code);
     // The code stays until the next call into Blood, and not everything that asks for it has made one.
     geos_rest();

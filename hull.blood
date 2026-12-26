@@ -14,7 +14,11 @@ pub fn convex_hull(points: [Point]) -> Vec<Point> {
     } else {
         keep_outer_points(points, mut sorted)
     }
-    sorted.sort_by({ (a: Point, b: Point) -> Ordering => compare_by_x(a, b) })
+    if sorted.len() < HULL_FILTERED_MIN {
+        sort_few_by_x(mut sorted)
+    } else {
+        sorted.sort_by({ (a: Point, b: Point) -> Ordering => compare_by_x(a, b) })
+    }
     let hull: Vec<Point> = Vec.with_capacity<Point>(64)
     // Along the top to the right, then along the bottom back.
     for p in sorted { hull_push(mut hull, 1, p) }
@@ -34,6 +38,20 @@ priv fn compare_by_x(a: Point, b: Point) -> Ordering {
     if a.x < b.x { return .Less }
     if a.x > b.x { return .Greater }
     if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+}
+
+/// An insertion sort, which keeps the order of equal points as `sort_by` does. For the few points of most hulls
+/// it is faster, because it compares them without a call.
+priv fn sort_few_by_x(mut points: Vec<Point>) {
+    for i in 1..points.len() {
+        let p = points[i]
+        let to = i
+        while to > 0 && compare_by_x(p, points[to - 1]) == .Less {
+            points[to] = points[to - 1]
+            to -= 1
+        }
+        points[to] = p
+    }
 }
 
 /// Add a point, and first take off those that then are no corners. The first `kept` ones stay.
