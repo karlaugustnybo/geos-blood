@@ -1,7 +1,7 @@
 // Questions about two geometries that have a yes or no, or the DE-9IM matrix, for an answer.
 #include "geos.h"
 
-uint64_t geos_relate(SHAPE_TYPES, SHAPE_TYPES, uint64_t any, uint64_t all);
+uint64_t geos_relate(SHAPE_TYPES, SHAPE_TYPES, uint64_t any, uint64_t all, uint64_t end_rule);
 uint64_t geos_areas_intersect(LAYER_TYPES, const Box *, size_t, LAYER_TYPES, const Box *, size_t);
 uint64_t geos_areas_cover(LAYER_TYPES, const Box *, size_t, LAYER_TYPES, const Box *, size_t);
 uint64_t geos_locate(LAYER_TYPES, const Box *, size_t, double x, double y);
@@ -26,10 +26,14 @@ static bool box_covers(Box a, Box b) { return a.min_x <= b.min_x && a.max_x >= b
 
 /// How much of the matrix is needed: the search ends when a cell reaches its dimension in `any`, or when all
 /// reach theirs in `all`.
-static uint64_t matrix_of(const Geom *a, const Geom *b, uint64_t any, uint64_t all) {
+static uint64_t matrix_by_rule(const Geom *a, const Geom *b, uint64_t any, uint64_t all, int end_rule) {
     const Shape *s = shape_with_dots(a), *t = shape_with_dots(b);
-    return geos_relate(SHAPE(s), SHAPE(t), any, all);
+    return geos_relate(SHAPE(s), SHAPE(t), any, all, (uint64_t)end_rule);
 }
+
+/// Ends of lines are their boundary where an odd number of lines ends.
+enum { ODD_ENDS = 1, ONE_END = 4 };
+static uint64_t matrix_of(const Geom *a, const Geom *b, uint64_t any, uint64_t all) { return matrix_by_rule(a, b, any, all, ODD_ENDS); }
 
 static char intersects(H h, const Geom *a, const Geom *b) {
     if (!boxes_meet(box_of(a), box_of(b)) || !is_finite(a) || !is_finite(b)) return 0;
@@ -124,9 +128,9 @@ static char equals(H h, const Geom *a, const Geom *b) {
     return trapped(h) ? FAILED : has(m, II) && !has(m, IE) && !has(m, BE) && !has(m, EI) && !has(m, EB);
 }
 
-static char *relate(H h, const Geom *a, const Geom *b) {
+static char *relate(H h, const Geom *a, const Geom *b, int end_rule) {
     if (!is_finite(a) || !is_finite(b)) { fail(h, "IllegalArgumentException: relate needs finite coordinates"); return NULL; }
-    uint64_t m = matrix_of(a, b, NOWHERE, NOWHERE);
+    uint64_t m = matrix_by_rule(a, b, NOWHERE, NOWHERE, end_rule);
     if (trapped(h)) return NULL;
     char *text = room(10);
     for (int i = 0; i < 9; i++) text[i] = has(m, i) ? (char)('0' + cell(m, i)) : 'F';
@@ -181,7 +185,11 @@ API char GEOSWithin_r(H h, const Geom *a, const Geom *b) { return covers(h, b, a
 API char GEOSCovers_r(H h, const Geom *a, const Geom *b) { return covers(h, a, b, false); }
 API char GEOSCoveredBy_r(H h, const Geom *a, const Geom *b) { return covers(h, b, a, false); }
 API char GEOSEquals_r(H h, const Geom *a, const Geom *b) { return equals(h, a, b); }
-API char *GEOSRelate_r(H h, const Geom *a, const Geom *b) { return relate(h, a, b); }
+API char *GEOSRelate_r(H h, const Geom *a, const Geom *b) { return relate(h, a, b, ODD_ENDS); }
+API char *GEOSRelateBoundaryNodeRule_r(H h, const Geom *a, const Geom *b, int rule) {
+    if (rule < ODD_ENDS || rule > ONE_END) { fail(h, "Invalid boundary node rule"); return NULL; }
+    return relate(h, a, b, rule);
+}
 API char GEOSRelatePattern_r(H h, const Geom *a, const Geom *b, const char *pattern) { return relate_pattern(h, a, b, pattern); }
 API char GEOSRelatePatternMatch_r(H h, const char *matrix, const char *pattern) { return matches(h, matrix, pattern); }
 
@@ -206,7 +214,7 @@ API char GEOSPreparedWithin_r(H h, const GEOSPreparedGeometry *p, const Geom *g)
 API char GEOSPreparedCovers_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return covers(h, p->geometry, g, false); }
 API char GEOSPreparedCoveredBy_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return covers(h, g, p->geometry, false); }
 API char GEOSPreparedContainsProperly_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return contains_properly(h, p->geometry, g); }
-API char *GEOSPreparedRelate_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return relate(h, p->geometry, g); }
+API char *GEOSPreparedRelate_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return relate(h, p->geometry, g, ODD_ENDS); }
 API char GEOSPreparedRelatePattern_r(H h, const GEOSPreparedGeometry *p, const Geom *g, const char *pattern) {
     return relate_pattern(h, p->geometry, g, pattern);
 }

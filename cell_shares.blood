@@ -1,0 +1,128 @@
+// How much of every cell of a grid polygons cover.
+namespace geometry
+
+/// Cells from the top left, row by row, that a geometry may reach, and what lies in them.
+priv struct CellShares {
+    /// The first column and lowest row, counted from below.
+    column: u64
+    row: u64
+    column_count: u64
+    row_count: u64
+    /// How much of each cell is to the right of an edge in it, less for an edge that goes down.
+    inside: Vec<f64>
+    /// The height of edges in each cell. All cells to the right of them have as much more.
+    height: Vec<f64>
+}
+
+/// Add to each cell the share of it that valid polygons cover, or, for lines, their length in it.
+pub fn add_cell_shares(area: Area, is_line: bool, grid: Box, columns: u64, rows: u64, mut cells: [f32]) {
+    assert cells.len() == columns * rows
+    let width = (grid.max_x - grid.min_x) / columns.to_f64()
+    let tall = (grid.max_y - grid.min_y) / rows.to_f64()
+    if !(width > 0.0) || !(tall > 0.0) || !boxes_meet(area.bounds, grid) { return }
+    let first_column = cell_number((area.bounds.min_x - grid.min_x) / width, columns)
+    let first_row = cell_number((area.bounds.min_y - grid.min_y) / tall, rows)
+    let column_count = cell_number((area.bounds.max_x - grid.min_x) / width, columns) + 1 - first_column
+    let row_count = cell_number((area.bounds.max_y - grid.min_y) / tall, rows) + 1 - first_row
+    let shares = CellShares {
+        column: first_column, row: first_row, column_count: column_count, row_count: row_count
+        inside: Vec.filled<f64>(column_count * row_count, 0.0), height: Vec.filled<f64>(column_count * row_count, 0.0)
+    }
+    let origin = Point { x: grid.min_x + first_column.to_f64() * width, y: grid.min_y + first_row.to_f64() * tall }
+    for polygon in 1..area.polygons.len() {
+        for ring in area.polygons[polygon - 1]..area.polygons[polygon] {
+            let start = area.rings[ring]
+            let end = area.rings[ring + 1]
+            if end - start < 2 { continue }
+            let is_shell = ring == area.polygons[polygon - 1]
+            let sign = if is_line { 1.0 } else if ring_is_ccw(area.points, start, end - 1) == is_shell { -1.0 } else { 1.0 }
+            for i in start + 1..end {
+                let p = area.points[i - 1]
+                let q = area.points[i]
+                let length = if is_line { apart(p, q) } else { 0.0 }
+                shares.add_edge(
+                    Point { x: (p.x - origin.x) / width, y: (p.y - origin.y) / tall }
+                    Point { x: (q.x - origin.x) / width, y: (q.y - origin.y) / tall }, sign, is_line, length
+                )
+            }
+        }
+    }
+    for row in 0..row_count {
+        let to_the_left = 0.0
+        let out = (rows - 1 - first_row - row) * columns + first_column
+        for column in 0..column_count {
+            let at = row * column_count + column
+            let share = to_the_left + shares.inside[at]
+            // Rounding leaves cells a little short of full or empty.
+            let whole = (share + 0.5).floor()
+            if !is_line && std.f64.abs(share - whole) < 1e-12 { share = whole }
+            cells[out + column] += share.to_f32()
+            to_the_left += shares.height[at]
+        }
+    }
+}
+
+/// The cell that a place is in, or the nearest.
+@inline
+priv fn cell_number(place: f64, count: u64) -> u64 {
+    if !(place > 0.0) { return 0 }
+    if place >= count.to_f64() { return count - 1 }
+    place.floor().to_u64()
+}
+
+/// Add an edge by the parts of it in each row. Coordinates count cells.
+priv fn CellShares.add_edge(mut shares: CellShares, p: Point, q: Point, sign: f64, is_line: bool, length: f64) {
+    let rows = shares.row_count.to_f64()
+    if p.y == q.y {
+        if is_line && p.y >= 0.0 && p.y <= rows { shares.add_in_row(cell_number(p.y, shares.row_count), p, q, sign, is_line, length) }
+        return
+    }
+    let low = std.f64.min(p.y, q.y)
+    let high = std.f64.max(p.y, q.y)
+    if high <= 0.0 || low >= rows { return }
+    let slope = (q.x - p.x) / (q.y - p.y)
+    let first = cell_number(low, shares.row_count)
+    let last = cell_number(high, shares.row_count)
+    for row in first..last + 1 {
+        let bottom = std.f64.max(low, row.to_f64())
+        let top = std.f64.min(high, (row + 1).to_f64())
+        if top <= bottom { continue }
+        let from = if p.y < q.y { bottom } else { top }
+        let to = if p.y < q.y { top } else { bottom }
+        // Whole ends are kept as they are.
+        let a = if from == p.y { p } else { Point { x: p.x + (from - p.y) * slope, y: from } }
+        let b = if to == q.y { q } else { Point { x: p.x + (to - p.y) * slope, y: to } }
+        shares.add_in_row(row, a, b, sign, is_line, length * (top - bottom) / (high - low))
+    }
+}
+
+/// Add a part of an edge that is within one row, by the parts of it in each column.
+priv fn CellShares.add_in_row(mut shares: CellShares, row: u64, p: Point, q: Point, sign: f64, is_line: bool, length: f64) {
+    let columns = shares.column_count.to_f64()
+    let left = std.f64.min(p.x, q.x)
+    let right = std.f64.max(p.x, q.x)
+    if left >= columns && !(is_line && left == columns) { return }
+    let start = row * shares.column_count
+    let height = (q.y - p.y) * sign
+    if left < 0.0 && !is_line {
+        // It has all cells to its right, however far to the left it is.
+        let share = if right <= 0.0 { height } else { height * (-left / (right - left)) }
+        shares.inside[start] += share
+        shares.height[start] += share
+    }
+    if right < 0.0 || (right == 0.0 && left < 0.0) { return }
+    let first = cell_number(left, shares.column_count)
+    let last = cell_number(right, shares.column_count)
+    for column in first..last + 1 {
+        let from = std.f64.max(left, column.to_f64())
+        let to = std.f64.min(right, (column + 1).to_f64())
+        if to < from || (to == from && right > left) { continue }
+        let part = if right > left { (to - from) / (right - left) } else { 1.0 }
+        if is_line {
+            shares.inside[start + column] += length * part
+            continue
+        }
+        shares.inside[start + column] += height * part * (1.0 - ((from + to) / 2.0 - column.to_f64()))
+        shares.height[start + column] += height * part
+    }
+}

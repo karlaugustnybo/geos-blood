@@ -58,10 +58,11 @@ priv struct Ray {
 }
 
 priv struct Work {
+    rule: EndRule
     goal: Goal
     cells: [i32; 9]
     done: bool
-    /// Ends of lines where an odd number of them end, which are their boundary. In order, for each geometry.
+    /// Ends of lines that are their boundary, in order, for each geometry.
     ends: [Vec<Point>; 2]
     /// For each geometry, what each of its lines and each of its rings has met.
     lines_met: [Vec<u8>; 2]
@@ -71,10 +72,11 @@ priv struct Work {
 
 /// The dimension of what each part of `a` has in common with each part of `b`, -1 for nothing. The polygons of
 /// one geometry must be valid together. If the goal ends the work early, some cells may be too low.
-pub fn relate(a: Shape, b: Shape, goal: Goal) -> [i32; 9] {
+pub fn relate(a: Shape, b: Shape, goal: Goal, rule: EndRule) -> [i32; 9] {
     let work = Work {
+        rule: rule
         goal: goal, cells: [-1; 9], done: false
-        ends: [line_ends(a.lines), line_ends(b.lines)]
+        ends: [line_ends(a.lines, rule), line_ends(b.lines, rule)]
         lines_met: [marks_for(a.lines), marks_for(b.lines)]
         rings_met: [marks_for(a.areas), marks_for(b.areas)]
         rays: []
@@ -102,7 +104,7 @@ pub fn relate(a: Shape, b: Shape, goal: Goal) -> [i32; 9] {
 }
 
 /// The location of `p` in a geometry: a row or column of the matrix.
-pub fn part_at(shape: Shape, p: Point) -> u64 {
+pub fn part_at(shape: Shape, p: Point, rule: EndRule) -> u64 {
     if !shape.areas.is_empty() {
         match locate(shape.areas, p) {
             .Inside => { return INTERIOR }
@@ -111,16 +113,16 @@ pub fn part_at(shape: Shape, p: Point) -> u64 {
         }
     }
     if !shape.lines.is_empty() {
-        let part = part_of_lines_at(shape.lines, p)
+        let part = part_of_lines_at(shape.lines, p, rule)
         if part != EXTERIOR { return part }
     }
     if has_dot(shape, p) { INTERIOR } else { EXTERIOR }
 }
 
-/// The same for the lines alone. An end is boundary if an odd number of lines ends there.
-priv fn part_of_lines_at(lines: Area, p: Point) -> u64 {
+/// The same for the lines alone.
+priv fn part_of_lines_at(lines: Area, p: Point, rule: EndRule) -> u64 {
     let found = false
-    let odd = false
+    let ends = 0u64
     let here = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
     if !boxes_meet(lines.bounds, here) { return EXTERIOR }
     let cursor = lines.cursor(here)
@@ -131,11 +133,11 @@ priv fn part_of_lines_at(lines: Area, p: Point) -> u64 {
             edges = edges & (edges - 1)
             if !on_segment(p, lines.points[i], lines.points[i + 1]) { continue }
             found = true
-            if i == lines.rings[run.ring] && lines.points[i] == p { odd = !odd }
-            if i + 2 == lines.rings[run.ring + 1] && lines.points[i + 1] == p { odd = !odd }
+            if i == lines.rings[run.ring] && lines.points[i] == p { ends += 1 }
+            if i + 2 == lines.rings[run.ring + 1] && lines.points[i + 1] == p { ends += 1 }
         }
     }
-    if odd { BOUNDARY } else if found { INTERIOR } else { EXTERIOR }
+    if ends > 0 && rule.has(ends) { BOUNDARY } else if found { INTERIOR } else { EXTERIOR }
 }
 
 pub fn has_dot(shape: Shape, p: Point) -> bool {
@@ -169,13 +171,32 @@ priv fn marks_for(layer: Area) -> Vec<u8> {
     Vec.filled<u8>(end - first, 0)
 }
 
-/// The points where an odd number of lines ends, in order.
-pub fn line_ends(lines: Area) -> Vec<Point> {
+/// Which ends of lines are their boundary, by how many end there. A closed line ends twice where it starts.
+@derive(Copy, Eq)
+pub enum EndRule {
+    /// What standards say.
+    Odd
+    Any
+    Several
+    One
+}
+
+priv fn EndRule.has(rule: EndRule, count: u64) -> bool {
+    match rule {
+        .Odd => count % 2 == 1
+        .Any => true
+        .Several => count > 1
+        .One => count == 1
+    }
+}
+
+/// The points that are boundary, in order.
+priv fn line_ends(lines: Area, rule: EndRule) -> Vec<Point> {
     let ends: Vec<Point> = []
     for line in 1..lines.rings.len() {
         let first = lines.points[lines.rings[line - 1]]
         let last = lines.points[lines.rings[line] - 1]
-        if first == last { continue }
+        if first == last && rule == .Odd { continue }
         ends.push(first)
         ends.push(last)
     }
@@ -186,7 +207,7 @@ pub fn line_ends(lines: Area) -> Vec<Point> {
     while i < ends.len() {
         let end = i + 1
         while end < ends.len() && ends[end] == ends[i] { end += 1 }
-        if (end - i) % 2 == 1 {
+        if rule.has(end - i) {
             ends[kept] = ends[i]
             kept += 1
         }
@@ -305,7 +326,7 @@ priv fn is_open_end(layer: Area, ring: u64, p: Point) -> bool {
     p == last && last != layer.points[layer.rings[ring]]
 }
 
-/// Whether edges pq and cd cross just where an odd number of lines ends.
+/// Whether edges pq and cd cross just at an end that is boundary.
 priv fn crosses_at_end(ends: [Point], p: Point, q: Point, c: Point, d: Point) -> bool {
     if ends.len() == 0 { return false }
     // The ends in this stretch of x are on neither edge if they are not where both may be.
@@ -503,13 +524,13 @@ priv fn place_rest(a: Shape, b: Shape, owner: u64, mut work: Work) {
     for i in 0..work.ends[owner].len() {
         let p = work.ends[owner][i]
         if !a.areas.is_empty() && locate(a.areas, p) != .Outside { continue }
-        mark_of(mut work, owner, BOUNDARY, part_at(b, p), 0)
+        mark_of(mut work, owner, BOUNDARY, part_at(b, p, work.rule), 0)
         if work.done { return }
     }
     let alone = a.areas.is_empty() && a.lines.is_empty()
     for p in a.dots {
-        let part = if alone { INTERIOR } else { part_at(a, p) }
-        mark_of(mut work, owner, part, part_at(b, p), 0)
+        let part = if alone { INTERIOR } else { part_at(a, p, work.rule) }
+        mark_of(mut work, owner, part, part_at(b, p, work.rule), 0)
         if work.done { return }
     }
 }

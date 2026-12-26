@@ -84,7 +84,7 @@ pub fn relate(
     b_line_points: [geometry.Point], b_line_rings: [u64], b_line_polygons: [u64], b_line_boxes: [geometry.Box], b_line_items: [u64],
     b_area_points: [geometry.Point], b_area_rings: [u64], b_area_polygons: [u64], b_area_boxes: [geometry.Box], b_area_items: [u64],
     b_bounds: [geometry.Box],
-    any: u64, all: u64
+    any: u64, all: u64, end_rule: u64
 ) -> u64 {
     let a = geometry.Shape.new(
         a_dot_points, geometry.BoxTree.view_of(a_dot_boxes, a_dot_items)
@@ -96,7 +96,12 @@ pub fn relate(
         geometry.Area.new(b_line_points, b_line_rings, b_line_polygons, b_bounds[0], b_line_boxes, b_line_items)
         geometry.Area.new(b_area_points, b_area_rings, b_area_polygons, b_bounds[0], b_area_boxes, b_area_items), b_bounds[0]
     )
-    let cells = geometry.relate(a, b, geometry.Goal { any: dimensions_of(any), all: dimensions_of(all) })
+    let cells = geometry.relate(a, b, geometry.Goal { any: dimensions_of(any), all: dimensions_of(all) }, match end_rule {
+        2 => geometry.EndRule.Any
+        3 => geometry.EndRule.Several
+        4 => geometry.EndRule.One
+        _ => geometry.EndRule.Odd
+    })
     let packed: u64 = 0
     for i in 0u64..9 { packed = packed | ((cells[i] + 1).to_u64() << (4 * i)) }
     packed
@@ -150,7 +155,7 @@ pub fn part_at(
         dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
         geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
         geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
-    ), geometry.Point { x: x, y: y })
+    ), geometry.Point { x: x, y: y }, .Odd)
 }
 
 /// 1 if c is left of the line from a to b, -1 if right, 0 if on it.
@@ -823,5 +828,15 @@ pub fn clean_coverage(
     }
     geometry.clean_coverage(points, rings, polygons, elements, snap, gap, overlap_rule, mut parts, mut polygon_counts)
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+/// Add the share of each cell of a grid that polygons cover, or the length of lines in it. Answers 0 for a trap.
+@export("geos_cell_shares")
+pub fn cell_shares(
+    points: [geometry.Point], rings: [u64], polygons: [u64], boxes: [geometry.Box], items: [u64], bounds: [geometry.Box]
+    grid: [geometry.Box], is_line: u64, columns: u64, rows: u64, mut cells: [f32]
+) -> u64 {
+    geometry.add_cell_shares(geometry.Area.new(points, rings, polygons, bounds[0], boxes, items), is_line == 1, grid[0], columns, rows, mut cells)
     1
 }
