@@ -807,3 +807,21 @@ pub fn check_coverage(
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
     2
 }
+
+/// Polygons of a list, changed so that they fit together, and how many each element of it has. Answers 0 for a trap.
+@export("geos_coverage_clean")
+pub fn clean_coverage(
+    points: [geometry.Point], rings: [u64], polygons: [u64], elements: [u64], snap: f64, gap: f64, rule: u64
+    mut polygon_counts: [u64], to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    let overlap_rule = match rule {
+        0 => geometry.OverlapRule.LongestBorder
+        1 => geometry.OverlapRule.MostArea
+        2 => geometry.OverlapRule.LeastArea
+        _ => geometry.OverlapRule.First
+    }
+    geometry.clean_coverage(points, rings, polygons, elements, snap, gap, overlap_rule, mut parts, mut polygon_counts)
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}

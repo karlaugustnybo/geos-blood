@@ -44,7 +44,7 @@ priv fn line_point_inside(shape: Shape, lines: Area) -> Point {
 }
 
 /// The middle of the widest stretch of a polygon at the height of about its middle.
-priv fn area_point_inside(areas: Area) -> Point {
+pub fn area_point_inside(areas: Area) -> Point {
     let widest = 0.0
     let found = areas.points[areas.rings[areas.polygons[0]]]
     let places: Vec<f64> = []

@@ -9,6 +9,10 @@ uint64_t geos_coverage_check(
     const double *points, size_t, const uint64_t *rings, size_t, const uint64_t *polygons, size_t, const uint64_t *elements, size_t,
     double gap, uint64_t *line_counts, size_t, uint64_t to
 );
+uint64_t geos_coverage_clean(
+    const double *points, size_t, const uint64_t *rings, size_t, const uint64_t *polygons, size_t, const uint64_t *elements, size_t,
+    double snap, double gap, uint64_t rule, uint64_t *polygon_counts, size_t, uint64_t to
+);
 
 static uint32_t rings_of(const Geom *g) {
     if (!is_collection(g)) return g->parts;
@@ -151,4 +155,68 @@ API int GEOSCoverageIsValid_r(H h, const Geom *g, double gap, Geom **wrong) {
     free(line_counts);
     cover_free(&cover);
     return !done ? 2 : done == 1;
+}
+
+typedef struct { double snap, gap; int rule; } GEOSCoverageCleanParams;
+enum { RULES = 4 };
+
+API GEOSCoverageCleanParams *GEOSCoverageCleanParams_create_r(H h) {
+    (void)h;
+    GEOSCoverageCleanParams *params = room(sizeof *params);
+    *params = (GEOSCoverageCleanParams){ .snap = -1 };
+    return params;
+}
+API void GEOSCoverageCleanParams_destroy_r(H h, GEOSCoverageCleanParams *params) { (void)h; free(params); }
+API int GEOSCoverageCleanParams_setSnappingDistance_r(H h, GEOSCoverageCleanParams *params, double distance) {
+    (void)h;
+    params->snap = distance;
+    return 1;
+}
+API int GEOSCoverageCleanParams_setGapMaximumWidth_r(H h, GEOSCoverageCleanParams *params, double width) {
+    (void)h;
+    params->gap = width;
+    return 1;
+}
+API int GEOSCoverageCleanParams_setOverlapMergeStrategy_r(H h, GEOSCoverageCleanParams *params, int rule) {
+    if (rule < 0 || rule >= RULES) { fail(h, "IllegalArgumentException: Invalid overlap merge strategy"); return 0; }
+    params->rule = rule;
+    return 1;
+}
+
+/// By default points become one that are nearer than this share of the whole.
+#define SNAP_SHARE 1e-8
+
+API Geom *GEOSCoverageCleanWithParams_r(H h, const Geom *g, const GEOSCoverageCleanParams *params) {
+    if (!is_polygonal(h, g)) return NULL;
+    if (!is_finite(g)) { fail(h, "IllegalArgumentException: Coordinates must be finite"); return NULL; }
+    Cover cover = cover_of(g);
+    double snap = params->snap;
+    if (!(snap >= 0)) {
+        Box box = box_of(g);
+        snap = cover.point_count ? hypot(box.max_x - box.min_x, box.max_y - box.min_y) * SNAP_SHARE : 0;
+    }
+    uint64_t *polygon_counts = calloc(cover.element_count + 1, 8);
+    if (!polygon_counts) abort();
+    Answer answer = { 0 };
+    Geom *result = NULL;
+    if (geos_coverage_clean(COVER(cover), snap, params->gap, (uint64_t)params->rule, polygon_counts, cover.element_count, TO(&answer))) {
+        Geom **children = room((cover.element_count + 1) * sizeof *children);
+        uint32_t at = 0;
+        for (size_t i = 0; i < cover.element_count; i++) {
+            uint32_t count = (uint32_t)polygon_counts[i];
+            children[i] = !count ? empty_new(POLYGON) : count == 1 ? answer.areas.items[at] : collection_new(MULTIPOLYGON, answer.areas.items + at, count);
+            at += count;
+        }
+        answer.areas.count = 0;
+        result = collection_new(COLLECTION, children, (uint32_t)cover.element_count);
+        result->srid = g->srid;
+        free(children);
+    } else trapped(h);
+    bag_drop(&answer.areas);
+    free(polygon_counts);
+    cover_free(&cover);
+    return result;
+}
+API Geom *GEOSCoverageClean_r(H h, const Geom *g) {
+    return GEOSCoverageCleanWithParams_r(h, g, &(GEOSCoverageCleanParams){ .snap = -1 });
 }

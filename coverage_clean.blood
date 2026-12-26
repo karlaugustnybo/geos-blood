@@ -1,0 +1,388 @@
+// Making polygons fit together that nearly do. See NOTICE.
+namespace geometry
+
+/// Which polygon gets a part that several of them cover.
+@derive(Copy, Eq)
+pub enum OverlapRule {
+    LongestBorder
+    MostArea
+    LeastArea
+    First
+}
+
+/// Points of which each stands for all that come later and are near it.
+priv struct Anchors {
+    within: f64
+    points: Vec<Point>
+    /// The last point of each square of the plane, by its hash, and the one before it.
+    heads: Vec<u32>
+    before: Vec<u32>
+}
+
+priv const NO_ANCHOR: u32 = 4_294_967_295
+/// Squares are this many times as wide as what is near, so that mostly one has to be looked at.
+priv const SQUARE_WIDTH: f64 = 8.0
+
+priv fn Anchors.new(count: u64, within: f64) -> Anchors {
+    let size: u64 = 16
+    while size < 2 * count { size *= 2 }
+    Anchors { within: within, points: [], heads: Vec.filled<u32>(size, NO_ANCHOR), before: [] }
+}
+
+/// The nearest point there is that is near, or this one.
+priv fn Anchors.anchor(mut anchors: Anchors, p: Point) -> Point {
+    let width = anchors.within * SQUARE_WIDTH
+    let nearest = p
+    let least = std.f64.INFINITY
+    let mask = anchors.heads.len() - 1
+    let first_x = ((p.x - anchors.within) / width).floor()
+    let first_y = ((p.y - anchors.within) / width).floor()
+    let last_x = ((p.x + anchors.within) / width).floor()
+    let last_y = ((p.y + anchors.within) / width).floor()
+    for step in 0u64..4 {
+        if step % 2 == 1 && last_x == first_x { continue }
+        if step >= 2 && last_y == first_y { continue }
+        let x = if step % 2 == 0 { first_x } else { last_x }
+        let y = if step < 2 { first_y } else { last_y }
+        let found = anchors.heads[mixed_bits(x, y) & mask]
+        while found != NO_ANCHOR {
+            let q = anchors.points[found.to_u64()]
+            let distance = apart(p, q)
+            if distance <= anchors.within && distance < least {
+                least = distance
+                nearest = q
+            }
+            found = anchors.before[found.to_u64()]
+        }
+    }
+    if least < std.f64.INFINITY { return nearest }
+    let slot = mixed_bits((p.x / width).floor(), (p.y / width).floor()) & mask
+    anchors.before.push(anchors.heads[slot])
+    anchors.heads[slot] = anchors.points.len().to_u32()
+    anchors.points.push(p)
+    p
+}
+
+/// A place on a side where it is cut, by how far along it that is.
+@derive(Copy)
+priv struct SideCut {
+    side: u32
+    along: f64
+    at: Point
+}
+
+priv const SIDES_PER_RUN: u64 = 8
+
+/// Cut sides where they cross or come near an end of another one.
+priv fn cuts_of_sides(shared: SharedSides, mut anchors: Anchors) -> Vec<SideCut> {
+    let within = anchors.within
+    let count = shared.sides.len()
+    let run_count = (count + SIDES_PER_RUN - 1) / SIDES_PER_RUN
+    let side_boxes = [box_of_segment(shared.nodes[side.from.to_u64()], shared.nodes[side.to.to_u64()]) for side in shared.sides]
+    let leaves: Vec<Box> = Vec.with_capacity<Box>(run_count)
+    for run in 0..run_count {
+        let box = BOX_EMPTY
+        for i in run * SIDES_PER_RUN..std.num.min((run + 1) * SIDES_PER_RUN, count) { box = box_union(box, side_boxes[i]) }
+        leaves.push(box)
+    }
+    let boxes = Vec.filled<Box>(box_tree_size(run_count), BOX_EMPTY)
+    let items = Vec.filled<u64>(run_count, 0)
+    box_tree_build(leaves, [i for i in 0..run_count], mut boxes, mut items)
+    let tree = BoxTree.view_of(boxes, items)
+    let cuts: Vec<SideCut> = []
+    for run in 0..run_count {
+        let end = std.num.min((run + 1) * SIDES_PER_RUN, count)
+        let cursor = tree.cursor(wider(leaves[run], within))
+        while true {
+            let found = tree.next(mut cursor)
+            if found == run_count { break }
+            let other = items[found]
+            if other < run { continue }
+            for i in run * SIDES_PER_RUN..end {
+                let wide = wider(side_boxes[i], within)
+                if !boxes_meet(wide, leaves[other]) { continue }
+                for j in std.num.max(i + 1, other * SIDES_PER_RUN)..std.num.min((other + 1) * SIDES_PER_RUN, count) {
+                    if boxes_meet(wide, side_boxes[j]) { cut_both(shared, i, j, mut anchors, mut cuts) }
+                }
+            }
+        }
+    }
+    cuts
+}
+
+@inline
+priv fn wider(box: Box, by: f64) -> Box { Box { min_x: box.min_x - by, min_y: box.min_y - by, max_x: box.max_x + by, max_y: box.max_y + by } }
+
+priv fn cut_both(shared: SharedSides, i: u64, j: u64, mut anchors: Anchors, mut cuts: Vec<SideCut>) {
+    let one = shared.sides[i]
+    let two = shared.sides[j]
+    let a = shared.nodes[one.from.to_u64()]
+    let b = shared.nodes[one.to.to_u64()]
+    let c = shared.nodes[two.from.to_u64()]
+    let d = shared.nodes[two.to.to_u64()]
+    let shares_from = one.from == two.from || one.from == two.to
+    let shares_to = one.to == two.from || one.to == two.to
+    if !shares_from && !shares_to && segment_contact(a, b, c, d) == .Cross {
+        let crossing = crossing_point(a, b, c, d)
+        let at = if anchors.within > 0.0 { anchors.anchor(crossing) } else { crossing }
+        cut_side(i, a, b, at, mut cuts)
+        cut_side(j, c, d, at, mut cuts)
+    }
+    let within = anchors.within
+    if !shares_from && is_near_side(a, c, d, within) { cut_side(j, c, d, a, mut cuts) }
+    if !shares_to && is_near_side(b, c, d, within) { cut_side(j, c, d, b, mut cuts) }
+    if two.from != one.from && two.from != one.to && is_near_side(c, a, b, within) { cut_side(i, a, b, c, mut cuts) }
+    if two.to != one.from && two.to != one.to && is_near_side(d, a, b, within) { cut_side(i, a, b, d, mut cuts) }
+}
+
+priv fn is_near_side(p: Point, a: Point, b: Point, within: f64) -> bool {
+    if within == 0.0 { return on_segment(p, a, b) }
+    if apart(p, a) < within || apart(p, b) < within { return false }
+    segment_distance(p, a, b) < within
+}
+
+@inline
+priv fn cut_side(side: u64, a: Point, b: Point, at: Point, mut cuts: Vec<SideCut>) {
+    if at == a || at == b { return }
+    cuts.push(SideCut { side: side.to_u32(), along: (at.x - a.x) * (b.x - a.x) + (at.y - a.y) * (b.y - a.y), at: at })
+}
+
+/// The faces between all sides, cut where they meet. Points nearer to each other than `within` become one.
+priv fn faces_between(points: [Point], rings: [u64], within: f64) -> Clipped {
+    let anchors = Anchors.new(points.len(), within)
+    let anchored = if within > 0.0 { [anchors.anchor(p) for p in points] } else { [p for p in points] }
+    let shared = SharedSides.new(anchored, rings)
+    let cuts = cuts_of_sides(shared, mut anchors)
+    cuts.sort_by({ (a: SideCut, b: SideCut) -> Ordering =>
+        if a.side != b.side { a.side.cmp(b.side) } else if a.along < b.along { .Less } else if a.along > b.along { .Greater } else { .Equal }
+    })
+    // Every piece once.
+    let nodes: Vec<Point> = Vec.with_capacity<Point>(shared.nodes.len() + cuts.len())
+    let numbers = NodeNumbers.new(shared.nodes.len() + cuts.len())
+    for node in shared.nodes { let _ = numbers.number(mut nodes, node) }
+    let pieces: Vec<Side> = Vec.with_capacity<Side>(shared.sides.len() + cuts.len())
+    let size: u64 = 16
+    while size < 2 * (shared.sides.len() + cuts.len()) { size *= 2 }
+    let slots = Vec.filled<u32>(size, NO_SIDE_YET)
+    let cut = 0u64
+    for number in 0..shared.sides.len() {
+        let from = shared.sides[number].from
+        while cut < cuts.len() && cuts[cut].side.to_u64() == number {
+            let to = numbers.number(mut nodes, cuts[cut].at).to_u32()
+            if from != to { let _ = find_side(mut pieces, mut slots, from, to) }
+            from = to
+            cut += 1
+        }
+        if from != shared.sides[number].to { let _ = find_side(mut pieces, mut slots, from, shared.sides[number].to) }
+    }
+    let ends: Vec<Point> = Vec.with_capacity<Point>(2 * pieces.len())
+    let lines: Vec<u64> = Vec.with_capacity<u64>(pieces.len() + 1)
+    lines.push(0)
+    for piece in pieces {
+        ends.push(nodes[piece.from.to_u64()])
+        ends.push(nodes[piece.to.to_u64()])
+        lines.push(ends.len())
+    }
+    let parts = Parts.new()
+    let uses = Vec.filled<u64>(pieces.len(), 0)
+    let _ = polygonize(ends, lines, .All, mut uses, mut parts)
+    let faces = Clipped.new()
+    std.mem.swap(mut faces, mut parts.areas)
+    faces
+}
+
+priv const NO_OWNER: u32 = 4_294_967_295
+
+/// Faces, and which element each is given to.
+priv struct Shares {
+    faces: Clipped
+    sides: SharedSides
+    /// The faces on both sides of each side, or NO_OWNER.
+    ones: Vec<u32>
+    others: Vec<u32>
+    areas: Vec<f64>
+    owners: Vec<u32>
+    /// How much area each element has so far.
+    totals: Vec<f64>
+    /// Elements next to a face, and how long their common border is.
+    around: Vec<(u32, f64)>
+}
+
+/// Give every element of a list polygons that share whole sides with those of others and overlap none. Points are
+/// moved by at most about `snap`. Gaps that no circle wider than `gap` fits into are filled. The polygons of the
+/// first element come first, and `polygon_counts` tells how many each has.
+pub fn clean_coverage(
+    points: [Point], rings: [u64], polygons: [u64], elements: [u64], snap: f64, gap: f64, rule: OverlapRule
+    mut parts: Parts, mut polygon_counts: [u64]
+) {
+    if points.len() == 0 { return }
+    let shares = Shares.new(faces_between(points, rings, snap), elements.len() - 1)
+    let holders: Vec<u32> = []
+    let holder_ends: Vec<u64> = []
+    let check = CoverageCheck.new(points, rings, polygons, elements)
+    check.index()
+    for face in 0..shares.owners.len() {
+        let start = holders.len()
+        check.find_holders(shares.point_in(face), mut holders)
+        holder_ends.push(holders.len())
+        if holders.len() == start + 1 { shares.give(face, holders[start]) }
+    }
+    for face in 0..shares.owners.len() {
+        let start = if face == 0 { 0u64 } else { holder_ends[face - 1] }
+        if holder_ends[face] - start < 2 { continue }
+        shares.give(face, shares.best_owner(face, holders[start..holder_ends[face]], rule))
+    }
+    for face in 0..shares.owners.len() {
+        let start = if face == 0 { 0u64 } else { holder_ends[face - 1] }
+        if holder_ends[face] > start || !(gap > 0.0) || !shares.is_narrow(face, gap) { continue }
+        shares.look_around(face)
+        let longest = 0.0
+        let owner = NO_OWNER
+        for (element, length) in shares.around {
+            if length > longest || (length == longest && element < owner) {
+                longest = length
+                owner = element
+            }
+        }
+        if owner != NO_OWNER { shares.give(face, owner) }
+    }
+    shares.merge(mut parts, mut polygon_counts)
+}
+
+priv fn Shares.new(move faces: Clipped, element_count: u64) -> Shares {
+    let sides = SharedSides.new(faces.points, faces.rings)
+    let face_count = faces.polygons.len() - 1
+    let ones = Vec.filled<u32>(sides.sides.len(), NO_OWNER)
+    let others = Vec.filled<u32>(sides.sides.len(), NO_OWNER)
+    let areas: Vec<f64> = Vec.with_capacity<f64>(face_count)
+    for face in 0..face_count {
+        let area = 0.0
+        for ring in faces.polygons[face]..faces.polygons[face + 1] {
+            let own = area_around(faces.points, faces.rings[ring], faces.rings[ring + 1])
+            area += if ring == faces.polygons[face] { own } else { -own }
+            for i in sides.rings[ring]..sides.rings[ring + 1] {
+                let side = sides.side_at[i].to_u64()
+                if ones[side] == NO_OWNER { ones[side] = face.to_u32() } else { others[side] = face.to_u32() }
+            }
+        }
+        areas.push(area)
+    }
+    Shares {
+        faces: faces, sides: sides, ones: ones, others: others, areas: areas, owners: Vec.filled<u32>(face_count, NO_OWNER)
+        totals: Vec.filled<f64>(element_count, 0.0), around: []
+    }
+}
+
+priv fn Shares.give(mut shares: Shares, face: u64, element: u32) {
+    shares.owners[face] = element
+    shares.totals[element.to_u64()] += shares.areas[face]
+}
+
+priv fn Shares.point_in(shares: Shares, face: u64) -> Point {
+    let polygons: [u64] = shares.faces.polygons[face..face + 2]
+    area_point_inside(Area.new(
+        shares.faces.points, shares.faces.rings, polygons, bounds_of(shares.faces.points, shares.faces.rings, polygons), [], []
+    ))
+}
+
+/// Whether no circle wider than this fits into a face.
+priv fn Shares.is_narrow(shares: Shares, face: u64, width: f64) -> bool {
+    // No circle in it has more area.
+    if shares.areas[face] <= 0.785 * width * width { return true }
+    let polygons: [u64] = shares.faces.polygons[face..face + 2]
+    let bounds = bounds_of(shares.faces.points, shares.faces.rings, polygons)
+    if std.f64.min(bounds.max_x - bounds.min_x, bounds.max_y - bounds.min_y) <= width { return true }
+    let area = Area.new(shares.faces.points, shares.faces.rings, polygons, bounds, [], [])
+    let (middle, border) = farthest_inside(area, .None, width / 1000.0)
+    2.0 * apart(middle, border) <= width
+}
+
+/// List the elements that have faces next to this one.
+priv fn Shares.look_around(mut shares: Shares, face: u64) {
+    shares.around.clear()
+    for i in shares.sides.rings[shares.faces.polygons[face]]..shares.sides.rings[shares.faces.polygons[face + 1]] {
+        let number = shares.sides.side_at[i].to_u64()
+        let beyond = if shares.ones[number].to_u64() == face { shares.others[number] } else { shares.ones[number] }
+        if beyond == NO_OWNER || shares.owners[beyond.to_u64()] == NO_OWNER { continue }
+        let side = shares.sides.sides[number]
+        shares.around.push((shares.owners[beyond.to_u64()], apart(shares.sides.nodes[side.from.to_u64()], shares.sides.nodes[side.to.to_u64()])))
+    }
+    shares.around.sort_by({ (a: (u32, f64), b: (u32, f64)) -> Ordering => a.0.cmp(b.0) })
+    let kept = 0u64
+    for i in 0..shares.around.len() {
+        let (element, length) = shares.around[i]
+        if kept > 0 && shares.around[kept - 1].0 == element {
+            shares.around[kept - 1] = (element, shares.around[kept - 1].1 + length)
+            continue
+        }
+        shares.around[kept] = (element, length)
+        kept += 1
+    }
+    shares.around.truncate(kept)
+}
+
+priv fn Shares.best_owner(mut shares: Shares, face: u64, holders: [u32], rule: OverlapRule) -> u32 {
+    if rule == .First { return holders[0] }
+    if rule == .LongestBorder { shares.look_around(face) }
+    let best = holders[0]
+    let most = -std.f64.INFINITY
+    for element in holders {
+        let value = match rule {
+            .LongestBorder => {
+                let length = 0.0
+                for (other, border) in shares.around { if other == element { length = border } }
+                length
+            }
+            .MostArea => shares.totals[element.to_u64()]
+            .LeastArea => -shares.totals[element.to_u64()]
+            .First => 0.0
+        }
+        if value > most {
+            most = value
+            best = element
+        }
+    }
+    best
+}
+
+/// The faces of every element as one.
+priv fn Shares.merge(shares: Shares, mut parts: Parts, mut polygon_counts: [u64]) {
+    let count = shares.owners.len()
+    let starts = Vec.filled<u64>(polygon_counts.len() + 1, 0)
+    for owner in shares.owners { if owner != NO_OWNER { starts[owner.to_u64() + 1] += 1 } }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let next = [starts[i] for i in 0..starts.len()]
+    let faces = Vec.filled<u64>(count, 0)
+    for face in 0..count {
+        if shares.owners[face] == NO_OWNER { continue }
+        let owner = shares.owners[face].to_u64()
+        faces[next[owner]] = face
+        next[owner] += 1
+    }
+    for element in 0..polygon_counts.len() {
+        let before = parts.areas.polygons.len()
+        let own = Clipped.new()
+        for face in faces[starts[element]..starts[element + 1]] {
+            for ring in shares.faces.polygons[face]..shares.faces.polygons[face + 1] {
+                append_points(mut own.points, shares.faces.points[shares.faces.rings[ring]..shares.faces.rings[ring + 1]])
+                own.rings.push(own.points.len())
+            }
+            own.polygons.push(own.rings.len() - 1)
+        }
+        if own.polygons.len() == 1 { continue }
+        if own.polygons.len() == 2 {
+            for ring in 1..own.rings.len() {
+                append_points(mut parts.areas.points, own.points[own.rings[ring - 1]..own.rings[ring]])
+                parts.areas.rings.push(parts.areas.points.len())
+            }
+            parts.areas.polygons.push(parts.areas.rings.len() - 1)
+        } else {
+            let none = Clipped.new()
+            let lines = Area.new(none.points, none.rings, none.polygons, BOX_EMPTY, [], [])
+            let areas = Area.new(own.points, own.rings, own.polygons, bounds_of(own.points, own.rings, own.polygons), [], [])
+            let outcome = coverage_union(lines, areas, mut parts)
+            assert outcome == .Done
+        }
+        polygon_counts[element] = parts.areas.polygons.len() - before
+    }
+}

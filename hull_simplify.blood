@@ -44,7 +44,7 @@ pub fn simplify_hulls(points: [Point], rings: [u64], polygons: [u64], limit: Cor
     }
 }
 
-priv fn area_around(points: [Point], start: u64, end: u64) -> f64 {
+pub fn area_around(points: [Point], start: u64, end: u64) -> f64 {
     let total = 0.0
     let origin = points[start]
     for i in start + 1..end {

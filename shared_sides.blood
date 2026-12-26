@@ -51,9 +51,10 @@ pub fn SharedSides.new(points: [Point], rings: [u64]) -> SharedSides {
     shared
 }
 
-priv const NO_SIDE_YET: u32 = 4_294_967_295
+pub const NO_SIDE_YET: u32 = 4_294_967_295
 
-priv fn find_side(mut sides: Vec<Side>, mut slots: [u32], from: u32, to: u32) -> u32 {
+/// The number of the side between two nodes, a new one if it was not there.
+pub fn find_side(mut sides: Vec<Side>, mut slots: [u32], from: u32, to: u32) -> u32 {
     let mask = slots.len() - 1
     let low = std.num.min(from, to).to_u64()
     let high = std.num.max(from, to).to_u64()

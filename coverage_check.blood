@@ -13,7 +13,7 @@ priv enum SideState {
 priv const SIDES_IN_RUN: u64 = 8
 
 /// All polygons of a coverage, which is a list of elements with any number of polygons.
-priv struct CoverageCheck {
+pub struct CoverageCheck {
     shared: SharedSides
     states: Vec<SideState>
     ring_polygon: Vec<u32>
@@ -56,7 +56,7 @@ pub fn check_coverage(points: [Point], rings: [u64], polygons: [u64], elements: 
     false
 }
 
-priv fn CoverageCheck.new(points: [Point], rings: [u64], polygons: [u64], elements: [u64]) -> CoverageCheck {
+pub fn CoverageCheck.new(points: [Point], rings: [u64], polygons: [u64], elements: [u64]) -> CoverageCheck {
     let shared = SharedSides.new(points, rings)
     let ring_polygon: Vec<u32> = []
     let polygon_element: Vec<u32> = []
@@ -123,7 +123,7 @@ priv fn CoverageCheck.match_sides(mut check: CoverageCheck) {
     }
 }
 
-priv fn CoverageCheck.index(mut check: CoverageCheck) {
+pub fn CoverageCheck.index(mut check: CoverageCheck) {
     let leaves: Vec<Box> = []
     let bounds = Vec.filled<Box>(check.polygon_element.len(), BOX_EMPTY)
     for ring in 0..check.is_right.len() {
@@ -228,7 +228,7 @@ priv fn point_along(share: f64, c: Point, d: Point) -> Point {
 }
 
 @inline
-priv fn apart(p: Point, q: Point) -> f64 { std.f64.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)) }
+pub fn apart(p: Point, q: Point) -> f64 { std.f64.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)) }
 
 /// Whether two sides lie along each other for longer than `gap`, and no farther apart than that.
 priv fn is_alongside(a: Point, b: Point, c: Point, d: Point, gap: f64) -> bool {
@@ -268,21 +268,28 @@ priv fn CoverageCheck.find_covered(mut check: CoverageCheck) {
 }
 
 priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p: Point) -> bool {
+    let holders: Vec<u32> = []
+    check.find_holders(p, mut holders)
+    for holder in holders { if holder != element { return true } }
+    false
+}
+
+/// Append the elements that a point is inside of, from the first to the last.
+pub fn CoverageCheck.find_holders(mut check: CoverageCheck, p: Point, mut holders: Vec<u32>) {
     let at = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
     // The ray goes to the right, past all polygons that may hold the point.
     let right = p.x
     let around = BoxTree.view_of(check.polygon_boxes, check.polygon_items)
-    let holders = around.cursor(at)
+    let boxed = around.cursor(at)
     while true {
-        let found = around.next(mut holders)
+        let found = around.next(mut boxed)
         if found == check.polygon_items.len() { break }
         let polygon = check.polygon_items[found]
-        if check.polygon_element[polygon] == element { continue }
         check.is_met[polygon] = true
         check.met.push(polygon.to_u32())
         right = std.f64.max(right, check.polygon_boxes[found].max_x)
     }
-    if check.met.len() == 0 { return false }
+    if check.met.len() == 0 { return }
     let tree = BoxTree.view_of(check.run_boxes, check.run_items)
     let cursor = tree.cursor(Box { min_x: p.x, min_y: p.y, max_x: right, max_y: p.y })
     let on_border: Vec<u32> = []
@@ -305,14 +312,23 @@ priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p:
         }
     }
     for polygon in on_border { check.is_odd[polygon.to_u64()] = false }
-    let is_inside = false
+    let first = holders.len()
     for polygon in check.met {
-        if check.is_odd[polygon.to_u64()] { is_inside = true }
+        let element = check.polygon_element[polygon.to_u64()]
+        if check.is_odd[polygon.to_u64()] {
+            // Mostly there are only one or two.
+            let at = first
+            while at < holders.len() && holders[at] != element { at += 1 }
+            if at == holders.len() { holders.push(element) }
+            while at > first && holders[at - 1] > holders[at] {
+                holders.swap(at - 1, at)
+                at -= 1
+            }
+        }
         check.is_odd[polygon.to_u64()] = false
         check.is_met[polygon.to_u64()] = false
     }
     check.met.clear()
-    is_inside
 }
 
 /// Lines along the wrong sides of a ring.
