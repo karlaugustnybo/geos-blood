@@ -27,7 +27,7 @@ priv struct CoverageCheck {
     run_items: Vec<u64>
     polygon_boxes: Vec<Box>
     polygon_items: Vec<u64>
-    /// Which polygons a ray has crossed an odd number of times, and which it has crossed at all.
+    /// Which polygons may hold the point looked at, and which of them a ray from it has crossed an odd number of times.
     is_odd: Vec<bool>
     is_met: Vec<bool>
     met: Vec<u32>
@@ -271,7 +271,6 @@ priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p:
     let at = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
     // The ray goes to the right, past all polygons that may hold the point.
     let right = p.x
-    let is_near = false
     let around = BoxTree.view_of(check.polygon_boxes, check.polygon_items)
     let holders = around.cursor(at)
     while true {
@@ -279,10 +278,11 @@ priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p:
         if found == check.polygon_items.len() { break }
         let polygon = check.polygon_items[found]
         if check.polygon_element[polygon] == element { continue }
-        is_near = true
+        check.is_met[polygon] = true
+        check.met.push(polygon.to_u32())
         right = std.f64.max(right, check.polygon_boxes[found].max_x)
     }
-    if !is_near { return false }
+    if check.met.len() == 0 { return false }
     let tree = BoxTree.view_of(check.run_boxes, check.run_items)
     let cursor = tree.cursor(Box { min_x: p.x, min_y: p.y, max_x: right, max_y: p.y })
     let on_border: Vec<u32> = []
@@ -292,7 +292,8 @@ priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p:
         let run = check.run_items[found]
         let ring = check.run_ring[run].to_u64()
         let polygon = check.ring_polygon[ring]
-        if check.element_of(ring) == element { continue }
+        // The ray may end within the others.
+        if !check.is_met[polygon.to_u64()] { continue }
         for i in check.runs[run].start..check.runs[run].end {
             let c = check.point(i)
             let d = check.point(check.after(ring, i))
@@ -300,10 +301,6 @@ priv fn CoverageCheck.is_inside_other(mut check: CoverageCheck, element: u32, p:
             if (c.y > p.y) == (d.y > p.y) { continue }
             let is_crossed = if c.y > p.y { orientation(d, c, p) > 0 } else { orientation(c, d, p) > 0 }
             if !is_crossed { continue }
-            if !check.is_met[polygon.to_u64()] {
-                check.is_met[polygon.to_u64()] = true
-                check.met.push(polygon)
-            }
             check.is_odd[polygon.to_u64()] = !check.is_odd[polygon.to_u64()]
         }
     }
