@@ -234,6 +234,7 @@ Geom *geom_clone(const Geom *g) {
 static void shape_free(Shape *shape) {
     if (!shape) return;
     free(atomic_load(&shape->dots_index));
+    slabs_free(atomic_load(&shape->slabs));
     free(shape);
 }
 

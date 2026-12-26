@@ -4,7 +4,6 @@
 
 uint64_t geos_tree_size(uint64_t count);
 void geos_tree_build(const Box *, size_t, Box *, size_t, uint64_t *, size_t);
-uint64_t geos_tree_find(const Box *, size_t, const uint64_t *, size_t, const Box *, size_t, uint64_t *, size_t);
 uint64_t geos_tree_nearest(const Box *, size_t, const uint64_t *, size_t, const Box *, size_t, uint64_t to);
 int GEOSDistance_r(H, const Geom *, const Geom *, double *);
 
@@ -79,20 +78,45 @@ static bool build(H h, GEOSSTRtree *tree) {
 }
 API int GEOSSTRtree_build_r(H h, GEOSSTRtree *tree) { return build(h, tree); }
 
-enum { FOUND_FEW = 512 };
+enum { FANOUT = 8, LEVELS_MAX = 12 };
 
+/// One bit for each of `count` boxes that meets the query, without branches since these are hard to predict.
+static inline unsigned that_meet(const Box *boxes, size_t count, Box query) {
+    unsigned found = 0;
+    for (size_t i = 0; i < count; i++) {
+        found |= (unsigned)((boxes[i].min_x <= query.max_x) & (boxes[i].max_x >= query.min_x)
+            & (boxes[i].min_y <= query.max_y) & (boxes[i].max_y >= query.min_y)) << i;
+    }
+    return found;
+}
+
+/// Walks the tree that `box_tree_build` in box_tree.blood made: each level after the one below it, eight to a node.
 API void GEOSSTRtree_query_r(H h, GEOSSTRtree *tree, const Geom *g, GEOSQueryCallback callback, void *data) {
     if (!tree->count || is_empty(g) || !build(h, tree)) return;
     Box query = box_of(g);
-    uint64_t few[FOUND_FEW], *found = few;
-    uint64_t count = geos_tree_find(tree->boxes, tree->box_count, tree->items, tree->count, &query, 1, found, FOUND_FEW);
-    if (count > FOUND_FEW + 1) {
-        found = room(count * sizeof *found);
-        count = geos_tree_find(tree->boxes, tree->box_count, tree->items, tree->count, &query, 1, found, count);
+    size_t starts[LEVELS_MAX + 1] = { 0 }, node = 0;
+    int level = 0;
+    for (size_t width = tree->count; width > 1; width = (width + FANOUT - 1) / FANOUT, level++) starts[level + 1] = starts[level] + width;
+    // The last box is around all of them.
+    if (!boxes_meet(query, tree->boxes[starts[level]])) return;
+    unsigned pending[LEVELS_MAX + 1];
+    int top = level;
+    pending[top] = 1;
+    while (true) {
+        if (!pending[level]) {
+            if (level == top) return;
+            level++;
+            node /= FANOUT;
+            continue;
+        }
+        size_t child = node * FANOUT + (size_t)__builtin_ctz(pending[level]);
+        pending[level] &= pending[level] - 1;
+        if (level == 0) { callback(tree->values[tree->items[child]], data); continue; }
+        level--;
+        node = child;
+        size_t first = starts[level] + node * FANOUT, left = starts[level + 1] - first;
+        pending[level] = left >= FANOUT ? that_meet(tree->boxes + first, FANOUT, query) : that_meet(tree->boxes + first, left, query);
     }
-    if (!count) trapped(h);
-    for (uint64_t i = 1; i < count; i++) callback(tree->values[found[i - 1]], data);
-    if (found != few) free(found);
 }
 
 API void GEOSSTRtree_iterate_r(H h, GEOSSTRtree *tree, GEOSQueryCallback callback, void *data) {

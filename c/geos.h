@@ -35,7 +35,11 @@ typedef struct Shape {
     bool finite;
     int dimension;        ///< Of the highest layer that has something, -1 if none has.
     _Atomic(void *) dots_index;
+    _Atomic(void *) slabs; ///< Of the areas' edges, see locate.c.
 } Shape;
+/// 0 inside, 1 on the boundary, 2 outside, for a shape that has areas only and a point in its box.
+uint64_t locate_in_areas(const Shape *shape, double x, double y);
+void slabs_free(void *slabs);
 
 typedef struct GEOSGeom_t Geom;
 typedef Geom GEOSGeometry;

@@ -4,7 +4,6 @@
 uint64_t geos_relate(SHAPE_TYPES, SHAPE_TYPES, uint64_t any, uint64_t all, uint64_t end_rule);
 uint64_t geos_areas_intersect(LAYER_TYPES, const Box *, size_t, LAYER_TYPES, const Box *, size_t);
 uint64_t geos_areas_cover(LAYER_TYPES, const Box *, size_t, LAYER_TYPES, const Box *, size_t);
-uint64_t geos_locate(LAYER_TYPES, const Box *, size_t, double x, double y);
 uint64_t geos_part_at(SHAPE_TYPES, double x, double y);
 
 // Cells of the matrix in reading order: interior, boundary and exterior of the first by those of the second.
@@ -70,7 +69,7 @@ static char intersects(H h, const Geom *a, const Geom *b) {
     const Shape *s = shape_of(a);
     bool answer;
     if (b->type == POINT) {
-        if (only_areas(s)) answer = geos_locate(LAYER(s->areas), &s->box, 1, b->xy[0], b->xy[1]) != 2;
+        if (only_areas(s)) answer = locate_in_areas(s, b->xy[0], b->xy[1]) != 2;
         else { s = shape_with_dots(a); answer = geos_part_at(SHAPE(s), b->xy[0], b->xy[1]) != 2; }
     } else {
         const Shape *t = shape_of(b);
@@ -90,7 +89,7 @@ static char covers(H h, const Geom *a, const Geom *b, bool inside) {
     const Shape *s = shape_of(a);
     bool answer;
     if (b->type == POINT && only_areas(s)) {
-        uint64_t part = geos_locate(LAYER(s->areas), &s->box, 1, b->xy[0], b->xy[1]);
+        uint64_t part = locate_in_areas(s, b->xy[0], b->xy[1]);
         answer = part == 0 || (part == 1 && !inside);
     } else {
         const Shape *t = shape_of(b);
@@ -256,7 +255,7 @@ static uint64_t part_at(const Geom *g, double x, double y) {
     // This is false for NaN too.
     if (!box_has(box_of(g), x, y) || !is_finite(g)) return 2;
     const Shape *s = shape_with_dots(g);
-    if (only_areas(s)) return geos_locate(LAYER(s->areas), &s->box, 1, x, y);
+    if (only_areas(s)) return locate_in_areas(s, x, y);
     return geos_part_at(SHAPE(s), x, y);
 }
 API char GEOSPreparedContainsXY_r(H h, const GEOSPreparedGeometry *p, double x, double y) {
