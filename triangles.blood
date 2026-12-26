@@ -1,0 +1,336 @@
+// Delaunay triangles, by Guibas and Stolfi's divide and conquer ("Primitives for the Manipulation of General
+// Subdivisions and the Computation of Voronoi Diagrams", 1985) in Dwyer's strips.
+namespace geometry
+
+priv const NO_ONE: u32 = 4_294_967_295
+
+/// Edges between points. An edge is two halves, `h` and `h ^ 1`, one from each end.
+pub struct Mesh {
+    /// All different, sorted by x and then y.
+    pub points: Vec<Point>
+    /// Where each half starts, or NO_ONE if there is no such edge now.
+    pub from: Vec<u32>
+    /// The next half from the same point, counterclockwise and clockwise.
+    next: Vec<u32>
+    before: Vec<u32>
+    /// Edges to use again.
+    free: Vec<u32>
+    /// A half with all others on its left, if there are two points.
+    pub hull: u32
+}
+
+pub const HALF_IS_GONE: u32 = NO_ONE
+
+@inline
+pub fn Mesh.to(mesh: Mesh, half: u32) -> u32 { mesh.from[(half ^ 1).to_u64()] }
+
+@inline
+pub fn Mesh.next_from(mesh: Mesh, half: u32) -> u32 { mesh.next[half.to_u64()] }
+
+@inline
+pub fn Mesh.before_from(mesh: Mesh, half: u32) -> u32 { mesh.before[half.to_u64()] }
+
+/// The half that follows around the face to the left.
+@inline
+pub fn Mesh.next_left(mesh: Mesh, half: u32) -> u32 { mesh.before[(half ^ 1).to_u64()] }
+
+@inline
+pub fn Mesh.start(mesh: Mesh, half: u32) -> Point { mesh.points[mesh.from[half.to_u64()].to_u64()] }
+
+@inline
+pub fn Mesh.end(mesh: Mesh, half: u32) -> Point { mesh.points[mesh.from[(half ^ 1).to_u64()].to_u64()] }
+
+priv fn Mesh.add_edge(mut mesh: Mesh, from: u32, to: u32) -> u32 {
+    let half = mesh.from.len().to_u32()
+    if mesh.free.len() > 0 {
+        half = mesh.free[mesh.free.len() - 1]
+        mesh.free.truncate(mesh.free.len() - 1)
+    } else {
+        for _ in 0..2u64 {
+            mesh.from.push(0)
+            mesh.next.push(0)
+            mesh.before.push(0)
+        }
+    }
+    let i = half.to_u64()
+    mesh.from[i] = from
+    mesh.from[i + 1] = to
+    mesh.next[i] = half
+    mesh.before[i] = half
+    mesh.next[i + 1] = half + 1
+    mesh.before[i + 1] = half + 1
+    half
+}
+
+/// Join the rings of halves around two points if they are apart, or part them if they are one.
+@inline
+priv fn Mesh.splice(mut mesh: Mesh, a: u32, b: u32) {
+    let after_a = mesh.next[a.to_u64()]
+    let after_b = mesh.next[b.to_u64()]
+    mesh.next[a.to_u64()] = after_b
+    mesh.next[b.to_u64()] = after_a
+    mesh.before[after_b.to_u64()] = a
+    mesh.before[after_a.to_u64()] = b
+}
+
+/// An edge from the end of one half to the start of another, with the same face on their left.
+priv fn Mesh.connect(mut mesh: Mesh, a: u32, b: u32) -> u32 {
+    let from = mesh.to(a)
+    let to = mesh.from[b.to_u64()]
+    let after = mesh.next_left(a)
+    let half = mesh.add_edge(from, to)
+    mesh.splice(half, after)
+    mesh.splice(half ^ 1, b)
+    half
+}
+
+priv fn Mesh.remove(mut mesh: Mesh, half: u32) {
+    let other = half ^ 1
+    mesh.splice(half, mesh.before_from(half))
+    mesh.splice(other, mesh.before_from(other))
+    mesh.from[half.to_u64()] = NO_ONE
+    mesh.from[other.to_u64()] = NO_ONE
+    mesh.free.push(lesser_half(half))
+}
+
+@inline
+priv fn lesser_half(half: u32) -> u32 { half & 4_294_967_294 }
+
+/// Replace an edge between two triangles by the other diagonal.
+pub fn Mesh.flip(mut mesh: Mesh, half: u32) {
+    let other = half ^ 1
+    let a = mesh.before_from(half)
+    let b = mesh.before_from(other)
+    mesh.splice(half, a)
+    mesh.splice(other, b)
+    mesh.splice(half, mesh.next_left(a))
+    mesh.splice(other, mesh.next_left(b))
+    mesh.from[half.to_u64()] = mesh.to(a)
+    mesh.from[other.to_u64()] = mesh.to(b)
+}
+
+/// The triangles of points that are all different and sorted by x and then y.
+pub fn Mesh.new(move points: Vec<Point>) -> Mesh {
+    let count = points.len()
+    assert count < 1_000_000_000
+    let mesh = Mesh {
+        points: points, from: Vec.with_capacity<u32>(6 * count), next: Vec.with_capacity<u32>(6 * count)
+        before: Vec.with_capacity<u32>(6 * count), free: [], hull: NO_ONE
+    }
+    if count < 2 { return mesh }
+    let strips = 1u64
+    while strips * strips * 24 < count { strips *= 2 }
+    let order = [i.to_u32() for i in 0..count]
+    let (first, _) = mesh.build_strips(mut order, 0, count, strips)
+    mesh.hull = first
+    let waiting: Vec<u32> = []
+    for i in 0..mesh.from.len() / 2 {
+        waiting.push(2 * i.to_u32())
+        mesh.settle([], mut waiting)
+    }
+    mesh
+}
+
+/// Triangles of strips side by side, each built from low to high. Answers as `build` does.
+priv fn Mesh.build_strips(mut mesh: Mesh, mut order: Vec<u32>, start: u64, end: u64, strips: u64) -> (u32, u32) {
+    if strips > 1 && end - start > 8 {
+        let middle = (start + end) / 2
+        let (left_out, left_in) = mesh.build_strips(mut order, start, middle, strips / 2)
+        let (right_in, right_out) = mesh.build_strips(mut order, middle, end, strips / 2)
+        return mesh.merge(left_out, left_in, right_in, right_out)
+    }
+    if end - start <= 8 { return mesh.build(order, start, end) }
+    let keys = [(mesh.points[i], i.to_u32()) for i in start..end]
+    // A quarter turn clockwise of the order by x and then y.
+    keys.sort_by({ (a: (Point, u32), b: (Point, u32)) -> Ordering =>
+        if a.0.y < b.0.y { .Less } else if a.0.y > b.0.y { .Greater } else if a.1 > b.1 { .Less } else { .Greater }
+    })
+    for i in start..end { order[i] = keys[i - start].1 }
+    let (first, _) = mesh.build(order, start, end)
+    // Around the hull, for the first and the last point by x.
+    let lowest = first
+    let highest = first
+    let half = mesh.next_from(first ^ 1)
+    while half != first {
+        if mesh.from[half.to_u64()] < mesh.from[lowest.to_u64()] { lowest = half }
+        if mesh.from[half.to_u64()] > mesh.from[highest.to_u64()] { highest = half }
+        half = mesh.next_from(half ^ 1)
+    }
+    (lowest, mesh.before_from(highest))
+}
+
+/// Triangles of the points in `order[start..end]`, at least two. Answers the half from the first of them with
+/// nothing on its right, and the half from the last with nothing on its left.
+priv fn Mesh.build(mut mesh: Mesh, order: Vec<u32>, start: u64, end: u64) -> (u32, u32) {
+    if end - start == 2 {
+        let half = mesh.add_edge(order[start], order[start + 1])
+        return (half, half ^ 1)
+    }
+    if end - start == 3 {
+        let a = mesh.add_edge(order[start], order[start + 1])
+        let b = mesh.add_edge(order[start + 1], order[start + 2])
+        mesh.splice(a ^ 1, b)
+        let turn = orientation(mesh.start(a), mesh.end(a), mesh.end(b))
+        if turn == 0 { return (a, b ^ 1) }
+        let c = mesh.connect(b, a)
+        return if turn > 0 { (a, b ^ 1) } else { (c ^ 1, c) }
+    }
+    let middle = (start + end) / 2
+    let (left_out, left_in) = mesh.build(order, start, middle)
+    let (right_in, right_out) = mesh.build(order, middle, end)
+    mesh.merge(left_out, left_in, right_in, right_out)
+}
+
+/// One set of triangles from two that lie on either side of a line.
+priv fn Mesh.merge(mut mesh: Mesh, left_out: u32, left_in: u32, right_in: u32, right_out: u32) -> (u32, u32) {
+    let left = left_in
+    let right = right_in
+    while true {
+        let a = mesh.start(left)
+        let b = mesh.start(right)
+        if orientation(b, a, mesh.end(left)) > 0 { left = mesh.next_left(left) } else if orientation(a, b, mesh.end(right)) < 0 {
+            right = mesh.next_from(right ^ 1)
+        } else { break }
+    }
+    // From right to left, and going up. Everything below is done.
+    let base = mesh.connect(right ^ 1, left)
+    let first = if mesh.from[left.to_u64()] == mesh.from[left_out.to_u64()] { base ^ 1 } else { left_out }
+    let last = if mesh.from[right.to_u64()] == mesh.from[right_out.to_u64()] { base } else { right_out }
+    while true {
+        let a = mesh.end(base)
+        let b = mesh.start(base)
+        let on_left = mesh.next_from(base ^ 1)
+        let p = mesh.end(on_left)
+        let has_left = orientation(a, b, p) > 0
+        if has_left {
+            while true {
+                let after = mesh.next_from(on_left)
+                let q = mesh.end(after)
+                if circle_side(a, b, p, q) <= 0 { break }
+                mesh.remove(on_left)
+                on_left = after
+                p = q
+            }
+        }
+        let on_right = mesh.before_from(base)
+        let r = mesh.end(on_right)
+        let has_right = orientation(a, b, r) > 0
+        if has_right {
+            while true {
+                let after = mesh.before_from(on_right)
+                let q = mesh.end(after)
+                if circle_side(a, b, r, q) <= 0 { break }
+                mesh.remove(on_right)
+                on_right = after
+                r = q
+            }
+        }
+        if !has_left && !has_right { break }
+        let takes_right = !has_left || (has_right && circle_side(a, b, p, r) > 0)
+        base = if takes_right { mesh.connect(on_right, base ^ 1) } else { mesh.connect(base ^ 1, on_left ^ 1) }
+    }
+    (first, last)
+}
+
+/// Whether there is a triangle to the left of a half.
+@inline
+pub fn Mesh.has_left(mesh: Mesh, half: u32) -> bool {
+    let after = mesh.next_left(half)
+    let last = mesh.next_left(after)
+    mesh.next_left(last) == half && orientation(mesh.start(half), mesh.end(half), mesh.end(after)) > 0
+}
+
+/// Flip edges, other than the fixed ones, until every circle around a triangle is empty as far as those allow.
+/// Points on one circle can be connected in several ways. Take the one where the last of any four has no edge across,
+/// so that the result does not depend on how it was found, and is the one GEOS has.
+pub fn Mesh.settle(mut mesh: Mesh, is_fixed: [bool], mut waiting: Vec<u32>) {
+    while waiting.len() > 0 {
+        let half = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        if mesh.from[half.to_u64()] == NO_ONE { continue }
+        if is_fixed.len() > 0 && is_fixed[(half >> 1).to_u64()] { continue }
+        let after = mesh.next_left(half)
+        let across = mesh.next_left(half ^ 1)
+        let p = mesh.to(after)
+        let q = mesh.to(across)
+        let highest = std.num.max(mesh.from[half.to_u64()], mesh.to(half))
+        // Without fixed edges only ties are left.
+        let is_last = highest > p && highest > q
+        if is_fixed.len() == 0 && !is_last { continue }
+        let side = circle_side(mesh.start(half), mesh.end(half), mesh.points[p.to_u64()], mesh.points[q.to_u64()])
+        if side < 0 || (side == 0 && !is_last) { continue }
+        if !mesh.has_left(half) || !mesh.has_left(half ^ 1) { continue }
+        for side in [after, mesh.next_left(after), across, mesh.next_left(across)] { waiting.push(side) }
+        mesh.flip(half)
+    }
+}
+
+/// Every triangle, as its corners counterclockwise from the first.
+pub fn Mesh.triangles(mesh: Mesh) -> Vec<[u32; 3]> {
+    let found = Vec.with_capacity<[u32; 3]>(2 * mesh.points.len())
+    for i in 0..mesh.from.len() {
+        let a = mesh.from[i]
+        if a == NO_ONE { continue }
+        let half = i.to_u32()
+        let after = mesh.next_left(half)
+        let b = mesh.from[after.to_u64()]
+        if b < a { continue }
+        let c = mesh.to(after)
+        if c < a || !mesh.has_left(half) { continue }
+        found.push([a, b, c])
+    }
+    found
+}
+
+/// Points sorted by x and then y, each only once. With a tolerance, those that are closer to one before are left out.
+pub fn distinct_points(points: [Point], tolerance: f64) -> Vec<Point> {
+    let sorted: Vec<Point> = Vec.with_capacity<Point>(points.len())
+    // Zeros of either sign are one.
+    for p in points { sorted.push(Point { x: p.x + 0.0, y: p.y + 0.0 }) }
+    sorted.sort_by({ (a: Point, b: Point) -> Ordering =>
+        if a.x < b.x { .Less } else if a.x > b.x { .Greater } else if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+    })
+    let kept = 0u64
+    for i in 0..sorted.len() {
+        if kept > 0 && sorted[kept - 1] == sorted[i] { continue }
+        sorted[kept] = sorted[i]
+        kept += 1
+    }
+    sorted.truncate(kept)
+    if !(tolerance > 0.0) { return sorted }
+    let apart: Vec<Point> = []
+    for p in sorted {
+        let is_near = false
+        let i = apart.len()
+        while i > 0 && !is_near {
+            i -= 1
+            if p.x - apart[i].x >= tolerance { break }
+            is_near = distance_of(p, apart[i]) < tolerance
+        }
+        if !is_near { apart.push(p) }
+    }
+    apart
+}
+
+/// The triangles between points as polygons, or the edges between them as lines.
+pub fn triangulate(points: [Point], tolerance: f64, only_edges: bool, mut parts: Parts) {
+    let mesh = Mesh.new(move distinct_points(points, tolerance))
+    if only_edges {
+        for i in 0..mesh.from.len() / 2 {
+            let a = mesh.from[2 * i]
+            if a == NO_ONE { continue }
+            let b = mesh.from[2 * i + 1]
+            parts.add_segment(mesh.points[std.num.min(a, b).to_u64()], mesh.points[std.num.max(a, b).to_u64()])
+        }
+        return
+    }
+    let triangles = mesh.triangles()
+    parts.areas.points.reserve(4 * triangles.len())
+    parts.areas.rings.reserve(triangles.len())
+    parts.areas.polygons.reserve(triangles.len())
+    for corners in triangles {
+        for i in [0u64, 1, 2, 0] { parts.areas.points.push(mesh.points[corners[i].to_u64()]) }
+        parts.areas.rings.push(parts.areas.points.len())
+        parts.areas.polygons.push(parts.areas.rings.len() - 1)
+    }
+}

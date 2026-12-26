@@ -1,0 +1,209 @@
+// Which side of a circle a point is on, exactly.
+namespace geometry
+
+/// (10 + 96 eps) eps with eps = 2^-53, from Shewchuk's first filter for this determinant.
+const CIRCLE_RELATIVE: f64 = 1.1102230246251577e-15
+/// Far more than what twice the precision can lose here: 2^-96.
+const CIRCLE_TWIN_RELATIVE: f64 = 1.262177448353619e-29
+/// Products of four differences, and their rounding errors, stay clear of overflow and underflow between these.
+const CIRCLE_LEAST: f64 = 1e-60
+const CIRCLE_MOST: f64 = 1e70
+
+/// 1 if `d` is inside the circle through `a`, `b` and `c`, which run counterclockwise, -1 if it is outside, and 0 if
+/// all four are on one circle. Exact for all finite coordinates.
+@inline
+pub fn circle_side(a: Point, b: Point, c: Point, d: Point) -> i32 {
+    let ax = a.x - d.x
+    let ay = a.y - d.y
+    let bx = b.x - d.x
+    let by = b.y - d.y
+    let cx = c.x - d.x
+    let cy = c.y - d.y
+    let bc = bx * cy
+    let cb = cx * by
+    let ca = cx * ay
+    let ac = ax * cy
+    let ab = ax * by
+    let ba = bx * ay
+    let a_square = ax * ax + ay * ay
+    let b_square = bx * bx + by * by
+    let c_square = cx * cx + cy * cy
+    let determinant = a_square * (bc - cb) + b_square * (ca - ac) + c_square * (ab - ba)
+    let size = (bc.abs() + cb.abs()) * a_square + (ca.abs() + ac.abs()) * b_square + (ab.abs() + ba.abs()) * c_square
+    let bound = CIRCLE_RELATIVE * size + FILTER_ABSOLUTE
+    if determinant > bound { return 1 }
+    if -determinant > bound { return -1 }
+    circle_side_closer(a, b, c, d, size)
+}
+
+/// A number as the sum of two that do not overlap.
+@derive(Copy)
+pub struct Twin {
+    pub high: f64
+    pub low: f64
+}
+
+@inline
+pub fn twin_sum(a: f64, b: f64) -> Twin {
+    let sum = a + b
+    let b_virtual = sum - a
+    Twin { high: sum, low: (a - (sum - b_virtual)) + (b - b_virtual) }
+}
+
+@inline
+pub fn twin_product(a: f64, b: f64) -> Twin {
+    let product = a * b
+    Twin { high: product, low: std.f64.fma(a, b, -product) }
+}
+
+@inline
+pub fn twin_settle(high: f64, low: f64) -> Twin {
+    let sum = high + low
+    Twin { high: sum, low: low - (sum - high) }
+}
+
+@inline
+pub fn twin_add(a: Twin, b: Twin) -> Twin {
+    let high = twin_sum(a.high, b.high)
+    let low = twin_sum(a.low, b.low)
+    let first = twin_settle(high.high, high.low + low.high)
+    twin_settle(first.high, first.low + low.low)
+}
+
+@inline
+pub fn twin_multiply(a: Twin, b: Twin) -> Twin {
+    let product = twin_product(a.high, b.high)
+    twin_settle(product.high, product.low + (a.high * b.low + a.low * b.high))
+}
+
+@inline
+pub fn twin_less(a: Twin, b: Twin) -> Twin { twin_add(a, Twin { high: -b.high, low: -b.low }) }
+
+@inline(never)
+priv fn circle_side_closer(a: Point, b: Point, c: Point, d: Point, size: f64) -> i32 {
+    let ax = twin_sum(a.x, -d.x)
+    let ay = twin_sum(a.y, -d.y)
+    let bx = twin_sum(b.x, -d.x)
+    let by = twin_sum(b.y, -d.y)
+    let cx = twin_sum(c.x, -d.x)
+    let cy = twin_sum(c.y, -d.y)
+    for difference in [ax, ay, bx, by, cx, cy] {
+        let is_mild = difference.high.abs() > CIRCLE_LEAST && difference.high.abs() < CIRCLE_MOST
+        if !is_mild && difference.high != 0.0 { return circle_side_whole(a, b, c, d) }
+    }
+    if ax.low == 0.0 && ay.low == 0.0 && bx.low == 0.0 && by.low == 0.0 && cx.low == 0.0 && cy.low == 0.0 {
+        return circle_side_summed([ax.high, bx.high, cx.high, ax.high, bx.high], [ay.high, by.high, cy.high, ay.high, by.high])
+    }
+    let bc = twin_less(twin_multiply(bx, cy), twin_multiply(cx, by))
+    let ca = twin_less(twin_multiply(cx, ay), twin_multiply(ax, cy))
+    let ab = twin_less(twin_multiply(ax, by), twin_multiply(bx, ay))
+    let a_part = twin_multiply(twin_add(twin_multiply(ax, ax), twin_multiply(ay, ay)), bc)
+    let b_part = twin_multiply(twin_add(twin_multiply(bx, bx), twin_multiply(by, by)), ca)
+    let c_part = twin_multiply(twin_add(twin_multiply(cx, cx), twin_multiply(cy, cy)), ab)
+    let total = twin_add(twin_add(a_part, b_part), c_part)
+    if total.high > CIRCLE_TWIN_RELATIVE * size { return 1 }
+    if -total.high > CIRCLE_TWIN_RELATIVE * size { return -1 }
+    circle_side_whole(a, b, c, d)
+}
+
+/// The sign from differences that have no error, as a sum of numbers that do not overlap. The first two come again
+/// at the end.
+priv fn circle_side_summed(x: [f64; 5], y: [f64; 5]) -> i32 {
+    let total: Vec<f64> = []
+    let next: Vec<f64> = []
+    let cross: Vec<f64> = []
+    let once: Vec<f64> = []
+    let twice: Vec<f64> = []
+    for i in 0..3u64 {
+        let plus = twin_product(x[i + 1], y[i + 2])
+        let minus = twin_product(x[i + 2], y[i + 1])
+        cross.clear()
+        for term in [plus.low, plus.high, -minus.low, -minus.high] { grow_sum(mut cross, term) }
+        for side in [x[i], y[i]] {
+            scale_sum(cross, side, mut once)
+            scale_sum(once, side, mut twice)
+            add_sums(total, twice, mut next)
+            std.mem.swap(mut total, mut next)
+        }
+    }
+    if total.len() == 0 { return 0 }
+    // The last is the largest, and more than all others together.
+    if total[total.len() - 1] > 0.0 { 1 } else { -1 }
+}
+
+/// Add one number to a sum of numbers that do not overlap, smallest first and without zeros.
+priv fn grow_sum(mut sum: Vec<f64>, value: f64) {
+    let carry = value
+    let kept = 0u64
+    for i in 0..sum.len() {
+        let two = twin_sum(carry, sum[i])
+        carry = two.high
+        if two.low != 0.0 {
+            sum[kept] = two.low
+            kept += 1
+        }
+    }
+    sum.truncate(kept)
+    if carry != 0.0 { sum.push(carry) }
+}
+
+/// Such a sum times a number.
+priv fn scale_sum(sum: [f64], factor: f64, mut result: Vec<f64>) {
+    result.clear()
+    if sum.len() == 0 || factor == 0.0 { return }
+    let first = twin_product(sum[0], factor)
+    if first.low != 0.0 { result.push(first.low) }
+    let carry = first.high
+    for i in 1..sum.len() {
+        let product = twin_product(sum[i], factor)
+        let low = twin_sum(carry, product.low)
+        if low.low != 0.0 { result.push(low.low) }
+        let high = twin_settle(product.high, low.high)
+        if high.low != 0.0 { result.push(high.low) }
+        carry = high.high
+    }
+    if carry != 0.0 { result.push(carry) }
+}
+
+/// Two such sums as one.
+priv fn add_sums(a: [f64], b: [f64], mut result: Vec<f64>) {
+    result.clear()
+    let i = 0u64
+    let j = 0u64
+    let carry = 0.0
+    while i < a.len() || j < b.len() {
+        let takes_a = j == b.len() || (i < a.len() && a[i].abs() < b[j].abs())
+        let value = if takes_a { a[i] } else { b[j] }
+        if takes_a { i += 1 } else { j += 1 }
+        let two = twin_sum(carry, value)
+        carry = two.high
+        if two.low != 0.0 { result.push(two.low) }
+    }
+    if carry != 0.0 { result.push(carry) }
+}
+
+/// The sign in whole numbers, for what the others cannot settle.
+priv fn circle_side_whole(a: Point, b: Point, c: Point, d: Point) -> i32 {
+    let coordinates = [parts_of(a.x), parts_of(a.y), parts_of(b.x), parts_of(b.y), parts_of(c.x), parts_of(c.y), parts_of(d.x), parts_of(d.y)]
+    let exponent_min: u64 = 2047
+    for part in coordinates {
+        if part.mantissa != 0 && part.exponent < exponent_min { exponent_min = part.exponent }
+    }
+    let whole = [whole_of(part, exponent_min) for part in coordinates]
+    let x = [whole[2 * i].sub(whole[6]) for i in 0..3u64]
+    let y = [whole[2 * i + 1].sub(whole[7]) for i in 0..3u64]
+    let total = std.bigint.BigInt.zero()
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let square = x[i].mul(x[i]).add(y[i].mul(y[i]))
+        total = total.add(square.mul(x[j].mul(y[k]).sub(x[k].mul(y[j]))))
+    }
+    if total.is_zero() { 0 } else if total.is_neg() { -1 } else { 1 }
+}
+
+priv fn whole_of(part: FloatParts, exponent_min: u64) -> std.bigint.BigInt {
+    if part.mantissa == 0 { return std.bigint.BigInt.zero() }
+    let size = std.bigint.BigInt.from_u64(part.mantissa).shl(part.exponent - exponent_min)
+    if part.negative { size.neg() } else { size }
+}

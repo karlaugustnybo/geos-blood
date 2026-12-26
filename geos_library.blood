@@ -701,3 +701,79 @@ pub fn simplify(points: [geometry.Point], lines: [u64], kinds: [u8], tolerance: 
     }
     1
 }
+
+/// Delaunay triangles, or the edges between them. Answers 0 for a trap and 1 when done.
+@export("geos_triangulate")
+pub fn triangles_between(points: [geometry.Point], tolerance: f64, only_edges: u64, to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    geometry.triangulate(points, tolerance, only_edges != 0, mut parts)
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+/// Where the last of four points is to the circle through the others, plus 1.
+@export("geos_circle_side")
+pub fn side_of_circle(points: [geometry.Point]) -> u64 {
+    let side = geometry.circle_side(points[0], points[1], points[2], points[3])
+    if side < 0 { 1 } else if side == 0 { 2 } else { 3 }
+}
+
+/// The cells of points in a box, or with `shape` 1 the sides between them, or with 2 the cells in the order of the
+/// points. Answers 0 for a trap and 1 when done. In order, it answers 2 more than twice the place of a point that is
+/// there twice, and 3 more than twice that of one that has no cell.
+@export("geos_voronoi")
+pub fn cells_around(points: [geometry.Point], tolerance: f64, shape: u64, within: [geometry.Box], to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    let order: Vec<u32> = []
+    let sites = geometry.distinct_points(points, tolerance)
+    if shape == 2 {
+        let is_used = Vec.filled<bool>(sites.len(), false)
+        for i in 0..points.len() {
+            let found = geometry.place_of(sites, points[i])
+            if found == sites.len() || sites.len() == 1 { return 3 + 2 * i }
+            if is_used[found] { return 2 + 2 * i }
+            is_used[found] = true
+            order.push(found.to_u32())
+        }
+    } else {
+        order = [i.to_u32() for i in 0..sites.len()]
+    }
+    geometry.closest_cells(move sites, order, shape == 1, within[0], mut parts)
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+/// Triangles that fill polygons. Answers 0 for a trap, 1 when done, and 2 if edges of a polygon cross.
+@export("geos_fill")
+pub fn fill_with_triangles(points: [geometry.Point], rings: [u64], polygons: [u64], to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    for i in 1..polygons.len() {
+        if !geometry.fill_polygon(points, rings[polygons[i - 1]..polygons[i] + 1], mut parts.areas) { return 2 }
+    }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+priv fn hull_limit(value: f64, is_length: u64) -> geometry.HullLimit {
+    if is_length != 0 { geometry.HullLimit.Length(value) } else { geometry.HullLimit.Share(value) }
+}
+
+/// A closer hull around points. Answers 0 for a trap, 1 when done, and 2 if there is no triangle.
+@export("geos_concave_hull")
+pub fn concave_hull_of(points: [geometry.Point], limit: f64, is_length: u64, allows_holes: u64, to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    if !geometry.concave_hull(points, hull_limit(limit, is_length), allows_holes != 0, mut parts.areas) { return 2 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+/// Triangles between polygons that are close. Answers 0 for a trap, 1 when done, and 2 if the polygons cross.
+@export("geos_fill_between")
+pub fn triangles_between_polygons(
+    points: [geometry.Point], rings: [u64], polygons: [u64], limit: f64, is_length: u64, is_tight: u64, allows_holes: u64, to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    if !geometry.fill_between(points, rings, polygons, hull_limit(limit, is_length), is_tight != 0, allows_holes != 0, mut parts.areas) { return 2 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}

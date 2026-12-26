@@ -1,0 +1,331 @@
+// Hulls that follow what they are around more closely, by taking triangles with long edges away from the outside.
+// See NOTICE.
+namespace geometry
+
+/// What a hull may keep, as the length of an edge.
+@derive(Copy)
+pub enum HullLimit {
+    /// Between the shortest edge at 0 and the longest at 1.
+    Share(f64)
+    Length(f64)
+}
+
+/// Turns the order of floats around.
+const BITS_MAX: u64 = 18_446_744_073_709_551_615
+
+/// The triangles of a mesh while some are taken away.
+priv struct Erosion {
+    /// By half, whether the triangle to its left is there.
+    is_there: Vec<bool>
+}
+
+/// A triangle by the length of its open side, or of its longest side to start a hole at, largest first. The numbers are those of floats that are not negative, which are in the
+/// same order.
+@derive(Copy, Eq, Ord)
+priv struct EdgeTriangle {
+    size: u64
+    area: u64
+    half: u32
+}
+
+/// The hull of points, as a polygon, clockwise. Answers false if there is no triangle.
+pub fn concave_hull(points: [Point], limit: HullLimit, allows_holes: bool, mut areas: Clipped) -> bool {
+    let mesh = Mesh.new(move distinct_points(points, 0.0))
+    let erosion = Erosion { is_there: [mesh.from[i] != HALF_IS_GONE && mesh.has_left(i.to_u32()) for i in 0..mesh.from.len()] }
+    let shortest = std.f64.INFINITY
+    let longest = 0.0
+    let some = HALF_IS_GONE
+    for i in 0..mesh.from.len() {
+        if !erosion.is_there[i] { continue }
+        let length = mesh.length(i.to_u32())
+        shortest = std.f64.min(shortest, length)
+        longest = std.f64.max(longest, length)
+        some = i.to_u32()
+    }
+    if some == HALF_IS_GONE { return false }
+    let length_max = limit.length(shortest, longest)
+    let queue = std.BinaryHeap.new<EdgeTriangle>()
+    // The hull has nothing on its right.
+    let half = mesh.hull
+    while true {
+        erosion.queue_outer(mesh, half, mut queue)
+        half = mesh.next_from(half ^ 1)
+        if half == mesh.hull { break }
+    }
+    erosion.erode(mesh, length_max, mut queue)
+    if allows_holes { erosion.open_holes(mesh, length_max) }
+    erosion.trace(mesh, mut areas)
+    true
+}
+
+priv fn HullLimit.length(limit: HullLimit, shortest: f64, longest: f64) -> f64 {
+    match limit {
+        .Length(length) => length
+        .Share(share) => if share == 0.0 { 0.0 } else if share == 1.0 { 2.0 * longest } else { share * (longest - shortest) + shortest }
+    }
+}
+
+@inline
+priv fn Mesh.length(mesh: Mesh, half: u32) -> f64 { distance_of(mesh.start(half), mesh.end(half)) }
+
+priv fn Mesh.length_most(mesh: Mesh, half: u32) -> f64 {
+    let after = mesh.next_left(half)
+    std.f64.max(mesh.length(half), std.f64.max(mesh.length(after), mesh.length(mesh.next_left(after))))
+}
+
+/// Queue the triangle to the left of a half with nothing on its right, if that is so for only this side.
+priv fn Erosion.queue_outer(erosion: Erosion, mesh: Mesh, half: u32, mut queue: std.BinaryHeap<EdgeTriangle>) {
+    if !erosion.is_there[half.to_u64()] || !erosion.has_one_open_side(mesh, half) { return }
+    let after = mesh.next_left(half)
+    let a = mesh.start(half)
+    let b = mesh.end(half)
+    let c = mesh.end(after)
+    let area = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0
+    queue.push(EdgeTriangle { size: mesh.length(half).to_bits(), area: area.to_bits(), half: half })
+}
+
+/// Of a half with nothing on its right.
+priv fn Erosion.has_one_open_side(erosion: Erosion, mesh: Mesh, half: u32) -> bool {
+    let after = mesh.next_left(half)
+    let last = mesh.next_left(after)
+    !erosion.is_there[(half ^ 1).to_u64()] && erosion.is_there[(after ^ 1).to_u64()] && erosion.is_there[(last ^ 1).to_u64()]
+}
+
+/// Whether there are triangles all around the start of a half.
+priv fn Erosion.is_surrounded(erosion: Erosion, mesh: Mesh, half: u32) -> bool {
+    let at = half
+    while true {
+        if !erosion.is_there[at.to_u64()] { return false }
+        at = mesh.next_from(at)
+        if at == half { return true }
+    }
+    true
+}
+
+priv fn Erosion.take(mut erosion: Erosion, mesh: Mesh, half: u32) {
+    let side = half
+    for _ in 0..3u64 {
+        erosion.is_there[side.to_u64()] = false
+        side = mesh.next_left(side)
+    }
+}
+
+/// Take triangles away from the outside in, until those left there are small, or would leave parts that only touch.
+priv fn Erosion.erode(mut erosion: Erosion, mesh: Mesh, length_max: f64, mut queue: std.BinaryHeap<EdgeTriangle>) {
+    while true {
+        let largest = match queue.pop() {
+            .Some(found) => found
+            .None => return
+        }
+        if f64.from_bits(largest.size) < length_max { return }
+        let half = largest.half
+        if !erosion.is_there[half.to_u64()] || !erosion.has_one_open_side(mesh, half) { continue }
+        let after = mesh.next_left(half)
+        let last = mesh.next_left(after)
+        if !erosion.is_surrounded(mesh, last) { continue }
+        erosion.take(mesh, half)
+        erosion.queue_outer(mesh, after ^ 1, mut queue)
+        erosion.queue_outer(mesh, last ^ 1, mut queue)
+    }
+}
+
+/// Start a hole at every large triangle that touches the outside nowhere, the smallest first.
+priv fn Erosion.open_holes(mut erosion: Erosion, mesh: Mesh, length_max: f64) {
+    let seeds = std.BinaryHeap.new<EdgeTriangle>()
+    for i in 0..mesh.from.len() {
+        if !erosion.is_there[i] { continue }
+        let half = i.to_u32()
+        let after = mesh.next_left(half)
+        let last = mesh.next_left(after)
+        if after < half || last < half { continue }
+        let size = mesh.length_most(half)
+        if size < length_max || erosion.touches_outside(mesh, half) { continue }
+        let area = (mesh.end(half).x - mesh.start(half).x) * (mesh.end(after).y - mesh.start(half).y) - (mesh.end(half).y - mesh.start(half).y) * (mesh.end(after).x - mesh.start(half).x)
+        seeds.push(EdgeTriangle { size: BITS_MAX - size.to_bits(), area: BITS_MAX - (area.abs() / 2.0).to_bits(), half: half })
+    }
+    while true {
+        let half = match seeds.pop() {
+            .Some(found) => found.half
+            .None => return
+        }
+        if !erosion.is_there[half.to_u64()] || erosion.touches_outside(mesh, half) { continue }
+        erosion.take(mesh, half)
+        let queue = std.BinaryHeap.new<EdgeTriangle>()
+        let side = half
+        for _ in 0..3u64 {
+            erosion.queue_outer(mesh, side ^ 1, mut queue)
+            side = mesh.next_left(side)
+        }
+        erosion.erode(mesh, length_max, mut queue)
+    }
+}
+
+priv fn Erosion.touches_outside(erosion: Erosion, mesh: Mesh, half: u32) -> bool {
+    let after = mesh.next_left(half)
+    !erosion.is_surrounded(mesh, half) || !erosion.is_surrounded(mesh, after) || !erosion.is_surrounded(mesh, mesh.next_left(after))
+}
+
+/// The outline of what is left as one polygon, with the outer ring first.
+priv fn Erosion.trace(erosion: Erosion, mesh: Mesh, mut areas: Clipped) {
+    let is_traced = Vec.filled<bool>(mesh.from.len(), false)
+    // A corner of the hull always stays.
+    let outer = mesh.hull
+    while !erosion.is_there[outer.to_u64()] {
+        outer = mesh.next_from(outer)
+        assert outer != mesh.hull
+    }
+    erosion.trace_ring(mesh, outer, mut is_traced, mut areas)
+    for i in 0..mesh.from.len() {
+        if erosion.is_there[i] && !erosion.is_there[i ^ 1] && !is_traced[i] { erosion.trace_ring(mesh, i.to_u32(), mut is_traced, mut areas) }
+    }
+    areas.polygons.push(areas.rings.len() - 1)
+}
+
+/// Around with what is left on the left, written the other way.
+priv fn Erosion.trace_ring(erosion: Erosion, mesh: Mesh, first: u32, mut is_traced: Vec<bool>, mut areas: Clipped) {
+    let start = areas.points.len()
+    let half = first
+    while true {
+        is_traced[half.to_u64()] = true
+        areas.points.push(mesh.start(half))
+        half = mesh.next_left(half)
+        while erosion.is_there[(half ^ 1).to_u64()] { half = mesh.next_left(half ^ 1) }
+        if half == first { break }
+    }
+    areas.points.push(areas.points[start])
+    let low = start
+    let high = areas.points.len() - 1
+    while low < high {
+        areas.points.swap(low, high)
+        low += 1
+        high -= 1
+    }
+    areas.rings.push(areas.points.len())
+}
+
+/// Triangles that fill the space between the shells of polygons where it is narrow. With `is_tight` the outside keeps
+/// only triangles that bridge two of them. Answers false if the shells cross.
+pub fn fill_between(
+    points: [Point], rings: [u64], polygons: [u64], limit: HullLimit, is_tight: bool, allows_holes: bool, mut areas: Clipped
+) -> bool {
+    let corners: Vec<Point> = []
+    let around = BOX_EMPTY
+    for i in 1..polygons.len() {
+        for j in rings[polygons[i - 1]]..rings[polygons[i - 1] + 1] {
+            corners.push(points[j])
+            around = box_union(around, box_of_segment(points[j], points[j]))
+        }
+    }
+    let far = 4.0 * std.f64.sqrt((around.max_x - around.min_x) * (around.max_x - around.min_x) + (around.max_y - around.min_y) * (around.max_y - around.min_y))
+    let frame = [
+        Point { x: around.min_x - far, y: around.min_y - far }, Point { x: around.min_x - far, y: around.max_y + far }
+        Point { x: around.max_x + far, y: around.min_y - far }, Point { x: around.max_x + far, y: around.max_y + far }
+    ]
+    for p in frame { corners.push(p) }
+    let fixed = FixedMesh.new(move Mesh.new(move distinct_points(corners, 0.0)))
+    // Which polygons a point is on.
+    let owners: Vec<(u32, u32)> = []
+    for i in 1..polygons.len() {
+        let start = rings[polygons[i - 1]]
+        let last = place_of(fixed.mesh.points, points[start]).to_u32()
+        for j in start + 1..rings[polygons[i - 1] + 1] {
+            let place = place_of(fixed.mesh.points, points[j]).to_u32()
+            if !fixed.fix(last, place) { return false }
+            last = place
+            owners.push((place, i.to_u32()))
+        }
+    }
+    fixed.settle()
+    owners.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    let owned = Vec.filled<u64>(fixed.mesh.points.len() + 1, 0)
+    for owner in owners { owned[owner.0.to_u64() + 1] += 1 }
+    for i in 1..owned.len() { owned[i] += owned[i - 1] }
+
+    let is_inside = fixed.insides()
+    let count = fixed.mesh.from.len()
+    let erosion = Erosion { is_there: [fixed.mesh.from[i] != HALF_IS_GONE && !is_inside[i] && fixed.mesh.has_left(i.to_u32()) for i in 0..count] }
+    let shortest = std.f64.INFINITY
+    let longest = 0.0
+    let framed: Vec<u32> = []
+    for i in 0..count {
+        let half = i.to_u32()
+        if !erosion.is_there[i] { continue }
+        let after = fixed.mesh.next_left(half)
+        let has_frame = is_one_of(frame, fixed.mesh.start(half)) || is_one_of(frame, fixed.mesh.end(half)) || is_one_of(frame, fixed.mesh.end(after))
+        if has_frame { framed.push(half) } else if erosion.is_there[i ^ 1] {
+            shortest = std.f64.min(shortest, fixed.mesh.length(half))
+            longest = std.f64.max(longest, fixed.mesh.length(half))
+        }
+    }
+    let length_max = limit.length(shortest, longest)
+    let queue: Vec<u32> = []
+    for half in framed { erosion.is_there[half.to_u64()] = false }
+    for half in framed { queue.push(half ^ 1) }
+    let eroder = Bridges { owners: owners, owned: owned, is_tight: is_tight, length_max: length_max }
+    eroder.erode(fixed.mesh, mut erosion, mut queue)
+    if allows_holes {
+        for i in 0..count {
+            let half = i.to_u32()
+            if !erosion.is_there[i] || !erosion.is_there[i ^ 1] || fixed.mesh.length(half) <= length_max { continue }
+            let after = fixed.mesh.next_left(half)
+            let last = fixed.mesh.next_left(after)
+            if !erosion.is_there[(after ^ 1).to_u64()] || !erosion.is_there[(last ^ 1).to_u64()] { continue }
+            erosion.take(fixed.mesh, half)
+            for side in [half ^ 1, after ^ 1, last ^ 1] { queue.push(side) }
+            eroder.erode(fixed.mesh, mut erosion, mut queue)
+        }
+    }
+    for i in 0..count {
+        if !erosion.is_there[i] { continue }
+        let half = i.to_u32()
+        let after = fixed.mesh.next_left(half)
+        let last = fixed.mesh.next_left(after)
+        if after < half || last < half { continue }
+        for p in [fixed.mesh.start(half), fixed.mesh.start(last), fixed.mesh.start(after), fixed.mesh.start(half)] { areas.points.push(p) }
+        areas.close_polygon()
+    }
+    true
+}
+
+priv fn is_one_of(frame: [Point; 4], p: Point) -> bool { p == frame[0] || p == frame[1] || p == frame[2] || p == frame[3] }
+
+/// Which triangles between polygons are taken away.
+priv struct Bridges {
+    /// Points with polygons they are on, by point, and where those of each point start.
+    owners: Vec<(u32, u32)>
+    owned: Vec<u64>
+    is_tight: bool
+    length_max: f64
+}
+
+/// Take away triangles from the outside in. The queue has halves with nothing on their right.
+priv fn Bridges.erode(bridges: Bridges, mesh: Mesh, mut erosion: Erosion, mut queue: Vec<u32>) {
+    while queue.len() > 0 {
+        let half = queue[queue.len() - 1]
+        queue.truncate(queue.len() - 1)
+        if !erosion.is_there[half.to_u64()] { continue }
+        let is_long = mesh.length(half) > bridges.length_max
+        if !is_long && !(bridges.is_tight && bridges.is_on_one(mesh, half)) { continue }
+        erosion.take(mesh, half)
+        let after = mesh.next_left(half)
+        queue.push(after ^ 1)
+        queue.push(mesh.next_left(after) ^ 1)
+    }
+}
+
+/// Whether all corners of a triangle are on the same polygon.
+priv fn Bridges.is_on_one(bridges: Bridges, mesh: Mesh, half: u32) -> bool {
+    let a = mesh.from[half.to_u64()].to_u64()
+    let b = mesh.to(half).to_u64()
+    let c = mesh.to(mesh.next_left(half)).to_u64()
+    for i in bridges.owned[a]..bridges.owned[a + 1] {
+        let polygon = bridges.owners[i].1
+        if bridges.has(b, polygon) && bridges.has(c, polygon) { return true }
+    }
+    false
+}
+
+priv fn Bridges.has(bridges: Bridges, point: u64, polygon: u32) -> bool {
+    for i in bridges.owned[point]..bridges.owned[point + 1] { if bridges.owners[i].1 == polygon { return true } }
+    false
+}

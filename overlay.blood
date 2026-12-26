@@ -360,6 +360,12 @@ pub struct Parts {
 
 pub fn Parts.new() -> Parts { Parts { areas: Clipped.new(), line_points: [], lines: [0], dots: [] } }
 
+pub fn Parts.add_segment(mut parts: Parts, a: Point, b: Point) {
+    parts.line_points.push(a)
+    parts.line_points.push(b)
+    parts.lines.push(parts.line_points.len())
+}
+
 @derive(Copy, Eq)
 pub enum Outcome { Done, Unsettled, NotValid }
 

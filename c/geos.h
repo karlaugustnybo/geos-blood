@@ -100,6 +100,9 @@ bool any_z(const Geom *g);
 bool any_m(const Geom *g);
 Box box_of(const Geom *g);
 bool is_finite(const Geom *g);
+/// How many points a geometry has, with those of its parts, and a copy of them. Answers where the copy ends.
+size_t point_count(const Geom *g);
+double *pour_points(const Geom *g, double *to);
 const Shape *shape_of(const Geom *g);
 /// The same, with a tree over the points if there are many.
 const Shape *shape_with_dots(const Geom *g);

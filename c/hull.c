@@ -15,13 +15,13 @@ void geos_emptiest_circle(SHAPE_TYPES, LAYER_TYPES, const Box *, size_t, double 
 
 typedef struct { Point *points; size_t count; } Corners;
 
-static size_t point_count(const Geom *g) {
+size_t point_count(const Geom *g) {
     if (!is_collection(g)) return g->count;
     size_t count = 0;
     for (uint32_t i = 0; i < g->parts; i++) count += point_count(g->children[i]);
     return count;
 }
-static double *pour_points(const Geom *g, double *to) {
+double *pour_points(const Geom *g, double *to) {
     if (is_collection(g)) {
         for (uint32_t i = 0; i < g->parts; i++) to = pour_points(g->children[i], to);
         return to;

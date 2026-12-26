@@ -1,0 +1,194 @@
+// Triangles that fill a polygon, with the empty circles of Delaunay as far as its edges allow.
+namespace geometry
+
+/// Triangles between points with some edges that must be there. They are added by flipping what is across, as in Sloan,
+/// "A Fast Algorithm for Generating Constrained Delaunay Triangulations", 1993.
+pub struct FixedMesh {
+    pub mesh: Mesh
+    /// By edge, half the number of its halves.
+    pub is_fixed: Vec<bool>
+    /// One half from every point.
+    some_half: Vec<u32>
+    /// Edges that have changed since the circles were last looked at.
+    changed: Vec<u32>
+}
+
+pub fn FixedMesh.new(move mesh: Mesh) -> FixedMesh {
+    let is_fixed = Vec.filled<bool>(mesh.from.len() / 2, false)
+    let some_half = Vec.filled<u32>(mesh.points.len(), 0)
+    for i in 0..mesh.from.len() {
+        if mesh.from[i] != HALF_IS_GONE { some_half[mesh.from[i].to_u64()] = i.to_u32() }
+    }
+    FixedMesh { mesh: mesh, is_fixed: is_fixed, some_half: some_half, changed: [] }
+}
+
+/// Fix the edge between two points, in pieces if others are on it. Answers whether no fixed edge crosses it.
+pub fn FixedMesh.fix(mut fixed: FixedMesh, from: u32, to: u32) -> bool {
+    let crossed: Vec<u32> = []
+    let at = from
+    while at != to {
+        crossed.clear()
+        let reached = fixed.cross(at, to, mut crossed)
+        if reached == HALF_IS_GONE { return false }
+        fixed.clear_way(at, reached, mut crossed)
+        let edge = fixed.edge_between(at, reached)
+        fixed.is_fixed[(edge >> 1).to_u64()] = true
+        at = reached
+    }
+    true
+}
+
+/// Restore the empty circles.
+pub fn FixedMesh.settle(mut fixed: FixedMesh) {
+    let waiting: Vec<u32> = []
+    std.mem.swap(mut waiting, mut fixed.changed)
+    fixed.mesh.settle(fixed.is_fixed, mut waiting)
+}
+
+/// The half from one point to another, which must be there.
+priv fn FixedMesh.edge_between(fixed: FixedMesh, from: u32, to: u32) -> u32 {
+    let first = fixed.some_half[from.to_u64()]
+    let half = first
+    while fixed.mesh.to(half) != to {
+        half = fixed.mesh.next_from(half)
+        assert half != first
+    }
+    half
+}
+
+/// All edges across the way from one point to another, up to the first point on it, which is answered. HALF_IS_GONE
+/// if one of them is fixed.
+priv fn FixedMesh.cross(fixed: FixedMesh, from: u32, to: u32, mut crossed: Vec<u32>) -> u32 {
+    let start = fixed.mesh.points[from.to_u64()]
+    let end = fixed.mesh.points[to.to_u64()]
+    let first = fixed.some_half[from.to_u64()]
+    let half = first
+    let is_found = false
+    let side = orientation(start, end, fixed.mesh.end(half))
+    while !is_found {
+        let other = fixed.mesh.to(half)
+        if other == to { return to }
+        if side == 0 && is_ahead(start, end, fixed.mesh.end(half)) { return other }
+        let after = fixed.mesh.next_from(half)
+        let side_after = orientation(start, end, fixed.mesh.end(after))
+        // Between these two, unless the way goes through the outside behind them.
+        if side < 0 && side_after > 0 && orientation(start, fixed.mesh.end(half), fixed.mesh.end(after)) > 0 {
+            is_found = true
+        } else {
+            half = after
+            side = side_after
+            assert half != first
+        }
+    }
+    let edge = fixed.mesh.next_left(half)
+    while true {
+        if fixed.is_fixed[(edge >> 1).to_u64()] { return HALF_IS_GONE }
+        crossed.push(edge)
+        let after = fixed.mesh.next_left(edge ^ 1)
+        let corner = fixed.mesh.to(after)
+        if corner == to { break }
+        let corner_side = orientation(start, end, fixed.mesh.points[corner.to_u64()])
+        if corner_side == 0 { return corner }
+        edge = if corner_side > 0 { after } else { fixed.mesh.next_left(after) }
+    }
+    to
+}
+
+priv fn is_ahead(start: Point, end: Point, p: Point) -> bool {
+    if start.x != end.x { return (p.x > start.x) == (end.x > start.x) }
+    (p.y > start.y) == (end.y > start.y)
+}
+
+/// Flip the edges across the way between two points until none is left.
+priv fn FixedMesh.clear_way(mut fixed: FixedMesh, from: u32, to: u32, mut crossed: Vec<u32>) {
+    let start = fixed.mesh.points[from.to_u64()]
+    let end = fixed.mesh.points[to.to_u64()]
+    let at = 0u64
+    let still: Vec<u32> = []
+    while crossed.len() > 0 {
+        still.clear()
+        for edge in crossed {
+            let left = fixed.mesh.to(fixed.mesh.next_left(edge))
+            let right = fixed.mesh.to(fixed.mesh.next_left(edge ^ 1))
+            let a = fixed.mesh.points[left.to_u64()]
+            let b = fixed.mesh.points[right.to_u64()]
+            let is_convex = orientation(a, b, fixed.mesh.start(edge)) * orientation(a, b, fixed.mesh.end(edge)) < 0
+            if !is_convex {
+                still.push(edge)
+                continue
+            }
+            for half in [edge, edge ^ 1] {
+                fixed.some_half[fixed.mesh.from[half.to_u64()].to_u64()] = fixed.mesh.before_from(half)
+            }
+            fixed.mesh.flip(edge)
+            if left != from && left != to && right != from && right != to && orientation(start, end, a) * orientation(start, end, b) < 0 {
+                still.push(edge)
+            } else { fixed.changed.push(edge) }
+        }
+        // Some edge can always be flipped (Sloan).
+        assert still.len() < crossed.len() || at < 1_000_000
+        at += 1
+        std.mem.swap(mut still, mut crossed)
+    }
+}
+
+/// By half, whether what is to its left is inside, where every fixed edge is a border.
+pub fn FixedMesh.insides(fixed: FixedMesh) -> Vec<bool> {
+    let is_inside = Vec.filled<bool>(fixed.mesh.from.len(), false)
+    let is_known = Vec.filled<bool>(fixed.mesh.from.len(), false)
+    // Around the outside.
+    let first = fixed.mesh.hull ^ 1
+    let half = first
+    let waiting: Vec<u32> = []
+    while true {
+        is_known[half.to_u64()] = true
+        waiting.push(half)
+        half = fixed.mesh.next_left(half)
+        if half == first { break }
+    }
+    while waiting.len() > 0 {
+        let half = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let side = half ^ 1
+        if is_known[side.to_u64()] { continue }
+        let inside = is_inside[half.to_u64()] != fixed.is_fixed[(half >> 1).to_u64()]
+        for _ in 0..3u64 {
+            is_known[side.to_u64()] = true
+            is_inside[side.to_u64()] = inside
+            waiting.push(side)
+            side = fixed.mesh.next_left(side)
+        }
+    }
+    is_inside
+}
+
+/// Triangles that fill one polygon, clockwise. Answers false if its edges cross.
+pub fn fill_polygon(points: [Point], rings: [u64], mut areas: Clipped) -> bool {
+    let start = rings[0]
+    let mesh = Mesh.new(move distinct_points(points[start..rings[rings.len() - 1]], 0.0))
+    if mesh.points.len() < 3 { return true }
+    let fixed = FixedMesh.new(move mesh)
+    for ring in 1..rings.len() {
+        if rings[ring] == rings[ring - 1] { continue }
+        let last = place_of(fixed.mesh.points, points[rings[ring - 1]]).to_u32()
+        for i in rings[ring - 1] + 1..rings[ring] {
+            let place = place_of(fixed.mesh.points, points[i]).to_u32()
+            if !fixed.fix(last, place) { return false }
+            last = place
+        }
+    }
+    fixed.settle()
+    let is_inside = fixed.insides()
+    for i in 0..is_inside.len() {
+        let half = i.to_u32()
+        if !is_inside[i] || fixed.mesh.from[i] == HALF_IS_GONE { continue }
+        let a = fixed.mesh.from[i]
+        let after = fixed.mesh.next_left(half)
+        let b = fixed.mesh.from[after.to_u64()]
+        let c = fixed.mesh.to(after)
+        if a > b || a > c { continue }
+        for corner in [a, c, b, a] { areas.points.push(fixed.mesh.points[corner.to_u64()]) }
+        areas.close_polygon()
+    }
+    true
+}

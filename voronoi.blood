@@ -1,0 +1,307 @@
+// Which part of a box is closest to each of some points.
+namespace geometry
+
+/// One side between two cells, inside the box. It runs with the cell of the lesser point on its left.
+@derive(Copy)
+priv struct CellSide {
+    start: Point
+    end: Point
+    is_inside: bool
+    /// Where it leaves the box, if it does: on which side counterclockwise from the lower left corner, and how far
+    /// along. Otherwise -1.
+    start_place: f64
+    end_place: f64
+}
+
+const NO_SIDE: CellSide = CellSide {
+    start: Point { x: 0.0, y: 0.0 }, end: Point { x: 0.0, y: 0.0 }, is_inside: false, start_place: -1.0, end_place: -1.0
+}
+
+/// The cells of points as polygons, or the sides between them as lines. `within` holds all points, which are sorted
+/// and all different. The cells come in the given order.
+pub fn closest_cells(move sites: Vec<Point>, order: Vec<u32>, only_edges: bool, within: Box, mut parts: Parts) {
+    let mesh = Mesh.new(move sites)
+    if mesh.points.len() == 1 && !only_edges {
+        if within.max_x > within.min_x && within.max_y > within.min_y {
+            for i in [0u64, 1, 2, 3, 0] { parts.areas.points.push(within.corner(i)) }
+            parts.areas.close_polygon()
+        }
+        return
+    }
+    let sides = mesh.cell_sides(within)
+    if only_edges {
+        for side in sides {
+            if side.is_inside && side.start != side.end { parts.add_segment(side.start, side.end) }
+        }
+        return
+    }
+    let some_half = Vec.filled<u32>(mesh.points.len(), 0)
+    for i in 0..mesh.from.len() {
+        if mesh.from[i] != HALF_IS_GONE { some_half[mesh.from[i].to_u64()] = i.to_u32() }
+    }
+    for i in order { mesh.add_cell(some_half[i.to_u64()], sides, within, mut parts.areas) }
+}
+
+/// Where a point is among sorted points, or their number if it is not there.
+pub fn place_of(sites: Vec<Point>, p: Point) -> u64 {
+    let low = 0u64
+    let high = sites.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let other = sites[middle]
+        if other.x < p.x || (other.x == p.x && other.y < p.y) { low = middle + 1 } else { high = middle }
+    }
+    if low < sites.len() && sites[low] == p { low } else { sites.len() }
+}
+
+/// The corners of a box clockwise from the lower left.
+priv fn Box.corner(box: Box, i: u64) -> Point {
+    Point { x: if i == 0 || i == 1 { box.min_x } else { box.max_x }, y: if i == 0 || i == 3 { box.min_y } else { box.max_y } }
+}
+
+pub fn Clipped.close_polygon(mut areas: Clipped) {
+    areas.rings.push(areas.points.len())
+    areas.polygons.push(areas.rings.len() - 1)
+}
+
+/// The cell of the point that the half `first` starts from, clockwise.
+priv fn Mesh.add_cell(mesh: Mesh, first: u32, sides: Vec<CellSide>, within: Box, mut areas: Clipped) {
+    let start = areas.points.len()
+    let half = first
+    let first_place = -1.0
+    let last_place = -1.0
+    while true {
+        let side = sides[(half >> 1).to_u64()]
+        if side.is_inside {
+            // Clockwise around its own point, a side runs with the point on its right.
+            let is_lesser = mesh.from[half.to_u64()] < mesh.to(half)
+            let from = if is_lesser { side.end } else { side.start }
+            let to = if is_lesser { side.start } else { side.end }
+            let from_place = if is_lesser { side.end_place } else { side.start_place }
+            if areas.points.len() == start { first_place = from_place } else { areas.add_corners(last_place, from_place, within) }
+            areas.add_new(start, from)
+            areas.add_new(start, to)
+            last_place = if is_lesser { side.start_place } else { side.end_place }
+        }
+        half = mesh.before_from(half)
+        if half == first { break }
+    }
+    if areas.points.len() == start { return }
+    areas.add_corners(last_place, first_place, within)
+    if areas.points[areas.points.len() - 1] != areas.points[start] { areas.points.push(areas.points[start]) }
+    if areas.points.len() < start + 4 {
+        areas.points.truncate(start)
+        return
+    }
+    if !is_convex_loop(areas.points, start) { areas.untangle(start) }
+    areas.close_polygon()
+}
+
+/// Whether the closed ring from `start` on never turns left.
+priv fn is_convex_loop(points: Vec<Point>, start: u64) -> bool {
+    let last = points.len() - 1
+    for i in start..last {
+        let after = if i + 2 > last { start + 1 } else { i + 2 }
+        if orientation(points[i], points[i + 1], points[after]) > 0 { return false }
+    }
+    true
+}
+
+/// Rounding can make a ring of very close corners cross itself. As a cell is convex, its hull is then as close.
+priv fn Clipped.untangle(mut areas: Clipped, start: u64) {
+    let ring = [areas.points[i] for i in start..areas.points.len()]
+    let place = ring[0]
+    let rings: Vec<u64> = [0, ring.len()]
+    let polygons: Vec<u64> = [0, 1]
+    if validity_at(ring, rings, polygons, false, mut IndexRoom.new(), mut place) == .Valid { return }
+    let hull = convex_hull(ring)
+    if hull.len() < 3 { return }
+    areas.points.truncate(start)
+    for p in hull { areas.points.push(p) }
+    areas.points.push(hull[0])
+}
+
+@inline
+priv fn Clipped.add_new(mut areas: Clipped, start: u64, p: Point) {
+    if areas.points.len() > start && areas.points[areas.points.len() - 1] == p { return }
+    areas.points.push(p)
+}
+
+/// The corners of the box between two places on its boundary, clockwise.
+priv fn Clipped.add_corners(mut areas: Clipped, from: f64, to: f64, within: Box) {
+    if from < 0.0 || to < 0.0 || from == to { return }
+    let end = if to > from { to } else { to + 4.0 }
+    let corner = from.floor() + 1.0
+    while corner < end {
+        areas.points.push(within.corner(corner.to_u64() % 4))
+        corner += 1.0
+    }
+}
+
+/// How far along the boundary of a box a point on it is, clockwise from the lower left, with sides of length 1.
+priv fn Box.place(box: Box, p: Point) -> f64 {
+    let along = if p.x == box.min_x { (p.y - box.min_y) / (box.max_y - box.min_y) } else if p.y == box.max_y {
+        1.0 + (p.x - box.min_x) / (box.max_x - box.min_x)
+    } else if p.x == box.max_x { 2.0 + (box.max_y - p.y) / (box.max_y - box.min_y) } else {
+        3.0 + (box.max_x - p.x) / (box.max_x - box.min_x)
+    }
+    if along >= 4.0 { 0.0 } else { along }
+}
+
+/// For every edge between two points, the part inside the box of the line where both are equally close and no other
+/// is closer.
+priv fn Mesh.cell_sides(mesh: Mesh, within: Box) -> Vec<CellSide> {
+    let centres = mesh.centres()
+    let sides = Vec.with_capacity<CellSide>(mesh.from.len() / 2)
+    for i in 0..mesh.from.len() / 2 {
+        if mesh.from[2 * i] == HALF_IS_GONE {
+            sides.push(NO_SIDE)
+            continue
+        }
+        let half = if mesh.from[2 * i] < mesh.from[2 * i + 1] { 2 * i } else { 2 * i + 1 }
+        sides.push(cell_side(mesh.points[mesh.from[half].to_u64()], mesh.points[mesh.from[half ^ 1].to_u64()], centres[half ^ 1], centres[half], within))
+    }
+    sides
+}
+
+const NO_CENTRE: Point = Point { x: std.f64.INFINITY, y: std.f64.INFINITY }
+
+/// The side between two cells. It starts at the centre to the right of `a` to `b` and ends at the one to the left, or
+/// goes on forever where there is none.
+priv fn cell_side(a: Point, b: Point, right: Point, left: Point, within: Box) -> CellSide {
+    let starts_inside = within.holds_point(right)
+    let ends_inside = within.holds_point(left)
+    if starts_inside && ends_inside {
+        return CellSide { start: right, end: left, is_inside: true, start_place: -1.0, end_place: -1.0 }
+    }
+    let middle = Point { x: a.x + (b.x - a.x) / 2.0, y: a.y + (b.y - a.y) / 2.0 }
+    let along = Point { x: a.y - b.y, y: b.x - a.x }
+    // The line is middle + t along, and the middle is inside.
+    let first = -std.f64.INFINITY
+    let last = std.f64.INFINITY
+    let first_at = middle
+    let last_at = middle
+    if along.x != 0.0 {
+        let to_min = (within.min_x - middle.x) / along.x
+        let to_max = (within.max_x - middle.x) / along.x
+        first = std.f64.min(to_min, to_max)
+        last = std.f64.max(to_min, to_max)
+        first_at = Point { x: if along.x > 0.0 { within.min_x } else { within.max_x }, y: middle.y + first * along.y }
+        last_at = Point { x: if along.x > 0.0 { within.max_x } else { within.min_x }, y: middle.y + last * along.y }
+    }
+    if along.y != 0.0 {
+        let to_min = (within.min_y - middle.y) / along.y
+        let to_max = (within.max_y - middle.y) / along.y
+        let from = std.f64.min(to_min, to_max)
+        let to = std.f64.max(to_min, to_max)
+        if from > first {
+            first = from
+            first_at = Point { x: middle.x + first * along.x, y: if along.y > 0.0 { within.min_y } else { within.max_y } }
+        }
+        if to < last {
+            last = to
+            last_at = Point { x: middle.x + last * along.x, y: if along.y > 0.0 { within.max_y } else { within.min_y } }
+        }
+    }
+    if !starts_inside && !ends_inside {
+        let start = if right == NO_CENTRE { -std.f64.INFINITY } else { place_along(right, middle, along) }
+        let end = if left == NO_CENTRE { std.f64.INFINITY } else { place_along(left, middle, along) }
+        if start >= last || end <= first { return NO_SIDE }
+    }
+    let first_in = within.nearest_to(first_at)
+    let last_in = within.nearest_to(last_at)
+    CellSide {
+        start: if starts_inside { right } else { first_in }, end: if ends_inside { left } else { last_in }, is_inside: true
+        start_place: if starts_inside { -1.0 } else { within.place(first_in) }
+        end_place: if ends_inside { -1.0 } else { within.place(last_in) }
+    }
+}
+
+priv fn Box.holds_point(box: Box, p: Point) -> bool { p.x > box.min_x && p.x < box.max_x && p.y > box.min_y && p.y < box.max_y }
+
+priv fn Box.nearest_to(box: Box, p: Point) -> Point {
+    Point { x: std.f64.min(std.f64.max(p.x, box.min_x), box.max_x), y: std.f64.min(std.f64.max(p.y, box.min_y), box.max_y) }
+}
+
+priv fn place_along(p: Point, start: Point, along: Point) -> f64 {
+    ((p.x - start.x) * along.x + (p.y - start.y) * along.y) / (along.x * along.x + along.y * along.y)
+}
+
+/// The centre of the circle around the triangle to the left of every half, or NO_CENTRE. Triangles on one circle
+/// have the same.
+priv fn Mesh.centres(mesh: Mesh) -> Vec<Point> {
+    let centres = Vec.filled<Point>(mesh.from.len(), NO_CENTRE)
+    for i in 0..mesh.from.len() {
+        let a = mesh.from[i]
+        if a == HALF_IS_GONE { continue }
+        let half = i.to_u32()
+        let after = mesh.next_left(half)
+        let b = mesh.from[after.to_u64()]
+        let c = mesh.to(after)
+        if b < a || c < a || !mesh.has_left(half) { continue }
+        let centre = centre_of(mesh.points[a.to_u64()], mesh.points[b.to_u64()], mesh.points[c.to_u64()])
+        for side in [half, after, mesh.next_left(after)] { centres[side.to_u64()] = centre }
+    }
+    let waiting: Vec<u32> = []
+    for i in 0..mesh.from.len() {
+        if mesh.from[i] == HALF_IS_GONE { continue }
+        waiting.push(i.to_u32())
+        while waiting.len() > 0 {
+            let half = waiting[waiting.len() - 1]
+            waiting.truncate(waiting.len() - 1)
+            let other = half ^ 1
+            let centre = centres[half.to_u64()]
+            let beside = centres[other.to_u64()]
+            if centre == beside || centre == NO_CENTRE || beside == NO_CENTRE { continue }
+            let a = mesh.start(half)
+            let apart = (centre.x - beside.x).abs() + (centre.y - beside.y).abs()
+            if apart > 1e-6 * ((centre.x - a.x).abs() + (centre.y - a.y).abs()) { continue }
+            // The lesser of the two, so that this ends.
+            if beside.x < centre.x || (beside.x == centre.x && beside.y < centre.y) { continue }
+            let after = mesh.next_left(other)
+            if circle_side(a, mesh.end(half), mesh.end(mesh.next_left(half)), mesh.end(after)) != 0 { continue }
+            for side in [other, after, mesh.next_left(after)] {
+                centres[side.to_u64()] = centre
+                waiting.push(side)
+            }
+        }
+    }
+    centres
+}
+
+/// The point as far from `a` as from `b` and `c`.
+priv fn centre_of(a: Point, b: Point, c: Point) -> Point {
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let cx = c.x - a.x
+    let cy = c.y - a.y
+    let area = product_difference(bx, cy, by, cx)
+    let size = (bx * cy).abs() + (by * cx).abs()
+    if area > 1e-4 * size {
+        let b_square = bx * bx + by * by
+        let c_square = cx * cx + cy * cy
+        return Point {
+            x: a.x + product_difference(b_square, cy, c_square, by) / (2.0 * area)
+            y: a.y + product_difference(c_square, bx, b_square, cx) / (2.0 * area)
+        }
+    }
+    // Almost on a line, where the errors in the differences matter.
+    let bx = twin_sum(b.x, -a.x)
+    let by = twin_sum(b.y, -a.y)
+    let cx = twin_sum(c.x, -a.x)
+    let cy = twin_sum(c.y, -a.y)
+    let area = twin_less(twin_multiply(bx, cy), twin_multiply(by, cx))
+    let b_square = twin_add(twin_multiply(bx, bx), twin_multiply(by, by))
+    let c_square = twin_add(twin_multiply(cx, cx), twin_multiply(cy, cy))
+    Point {
+        x: a.x + twin_less(twin_multiply(b_square, cy), twin_multiply(c_square, by)).high / (2.0 * area.high)
+        y: a.y + twin_less(twin_multiply(c_square, bx), twin_multiply(b_square, cx)).high / (2.0 * area.high)
+    }
+}
+
+/// ab - cd without cancellation (Kahan).
+@inline
+priv fn product_difference(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let product = c * d
+    std.f64.fma(a, b, -product) + std.f64.fma(-c, d, product)
+}

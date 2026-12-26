@@ -101,13 +101,13 @@ priv fn orientation_sum(a: Point, b: Point, c: Point) -> i32 {
 
 /// A finite f64 as mantissa * 2^(exponent - 1075).
 @derive(Copy)
-priv struct FloatParts {
-    mantissa: u64
-    exponent: u64
-    negative: bool
+pub struct FloatParts {
+    pub mantissa: u64
+    pub exponent: u64
+    pub negative: bool
 }
 
-priv fn parts_of(value: f64) -> FloatParts {
+pub fn parts_of(value: f64) -> FloatParts {
     let bits = value.to_bits()
     let exponent = (bits >> 52) & 2047
     assert exponent != 2047
