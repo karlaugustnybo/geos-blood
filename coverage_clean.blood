@@ -292,9 +292,7 @@ priv fn Shares.is_narrow(shares: Shares, face: u64, width: f64) -> bool {
     let polygons: [u64] = shares.faces.polygons[face..face + 2]
     let bounds = bounds_of(shares.faces.points, shares.faces.rings, polygons)
     if std.f64.min(bounds.max_x - bounds.min_x, bounds.max_y - bounds.min_y) <= width { return true }
-    let area = Area.new(shares.faces.points, shares.faces.rings, polygons, bounds, [], [])
-    let (middle, border) = farthest_inside(area, .None, width / 1000.0)
-    2.0 * apart(middle, border) <= width
+    !fits_wider(Area.new(shares.faces.points, shares.faces.rings, polygons, bounds, [], []), width)
 }
 
 /// List the elements that have faces next to this one.

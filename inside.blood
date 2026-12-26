@@ -145,6 +145,35 @@ pub fn farthest_inside(areas: Area, others: Option<Shape>, wanted_tolerance: f64
     (best.middle, farthest.nearest(best.middle, mut search))
 }
 
+/// Whether some circle in polygons is wider than this, by more than a thousandth.
+pub fn fits_wider(areas: Area, width: f64) -> bool {
+    let radius = width / 2.0
+    let least = radius * 1.001
+    let bounds = areas.bounds
+    let farthest = Farthest { areas: areas, others: .None }
+    let search = Search.new()
+    let half = greater(bounds.max_x - bounds.min_x, bounds.max_y - bounds.min_y) / 2.0
+    // Depth first: at most three cells wait at each depth.
+    let cells: Vec<Cell> = [farthest.cell(Point { x: (bounds.min_x + bounds.max_x) / 2.0, y: (bounds.min_y + bounds.max_y) / 2.0 }, half, mut search)]
+    while cells.len() > 0 {
+        let cell = cells[cells.len() - 1]
+        cells.truncate(cells.len() - 1)
+        if cell.distance > least { return true }
+        // Cells smaller than a thousandth of the circle have nothing new, whatever rounding makes of them.
+        if !(cell.most > least) || cell.half < radius * 0.0005 { continue }
+        let quarter = cell.half / 2.0
+        for corner in 0u64..4 {
+            let part = farthest.cell(Point {
+                x: cell.middle.x + (if corner % 2 == 0 { -quarter } else { quarter })
+                y: cell.middle.y + (if corner / 2 == 0 { -quarter } else { quarter })
+            }, quarter, mut search)
+            if part.distance > least { return true }
+            if part.most > least { cells.push(part) }
+        }
+    }
+    false
+}
+
 priv fn Farthest.nearest(farthest: Farthest, p: Point, mut search: Search) -> Point {
     let nearest = Nearest.below(std.f64.INFINITY)
     match farthest.others {
