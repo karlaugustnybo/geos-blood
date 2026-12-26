@@ -14,14 +14,19 @@ import numpy as np
 CASES = 3000
 # What may differ, in how many of the cases, and why.
 ALLOWED = {
-    "buffer area": 6,           # Which loops of a border that crosses itself are left out.
-    "buffer mitre area": 12,
-    "buffer inward area": 6,
-    "buffer line area": 3,
-    "offset curve length": 60,
-    "simplify points": 3,
-    "structure area": 30,       # Repairs of invalid input that touches itself.
+    "buffer area": 2,           # Strips about 1e-7 wide, where a border crosses itself.
+    "buffer mitre area": 2,
+    "buffer inward area": 2,
+    "buffer line area": 1,
+    "offset curve length": 3,
 }
+
+# A line that covers its two crossings with corners of polygons, which rounding puts beside them.
+LINE_OVER_CORNERS = "LINESTRING (5 5, 2 8)"
+CORNERS = "MULTIPOLYGON (((2 8, 2 7, 4 6, 2 8)), ((5 5, 5 7, 3 5, 5 3, 5 5)))"
+# Repair makes a hole here that meets its shell in one point, off by rounding.
+HOLE_ON_SHELL = """MULTIPOLYGON (((1 0, 2 1, 3 2, 2 2, 1 0), (1 -2, -2 0, -3 0, -2 -3, 0 -3, 2 3, -1 -1, 0 -3, 1 -2)),
+    ((0 3, -2 1, -3 0, -2 -1, 0 -2, 2 -2, 1 0, 1 0, 1 0, 0 3), (0 3, -2 -1, -1 1, 0 3)))"""
 
 
 def star(random, whole):
@@ -64,6 +69,7 @@ def ask(path):
         exact[f"{name} line"] = ask_pair(one, line)
         exact[f"{name} lines"] = ask_pair(walk, line)
         exact[f"{name} point"] = ask_pair(one, point)
+    exact["relate at corners"] = [shapely.relate(shapely.from_wkt(LINE_OVER_CORNERS), shapely.from_wkt(CORNERS))]
     exact["wkt"] = shapely.to_wkt(one, rounding_precision=16)
     exact["wkt short"] = shapely.to_wkt(one)
     exact["wkb"] = shapely.to_wkb(shapely.from_wkt(shapely.to_wkt(walk, rounding_precision=17)))
@@ -88,7 +94,11 @@ def ask(path):
     close["voronoi length"] = length(shapely.voronoi_polygons(one[::5], only_edges=True))
     close["repaired area"] = area(shapely.make_valid(invalid))
     close["structure area"] = area(shapely.make_valid(invalid, method="structure", keep_collapsed=False))
+    hole_on_shell = shapely.from_wkt(HOLE_ON_SHELL)
+    close["hole on shell area"] = area(shapely.make_valid(hole_on_shell, method="structure", keep_collapsed=False))
     close["simplify points"] = count(shapely.simplify(one, 0.8)).astype(float)
+    both = shapely.multipolygons(np.c_[one, two])
+    close["simplify together points"] = count(shapely.simplify(both, 0.8)).astype(float)
     close["centroid"] = shapely.get_coordinates(shapely.centroid(one)).ravel()
     close["line merge length"] = length(shapely.line_merge(shapely.node(line)))
     with open(path, "wb") as file:

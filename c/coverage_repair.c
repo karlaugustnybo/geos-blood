@@ -202,7 +202,9 @@ API Geom *GEOSCoverageCleanWithParams_r(H h, const Geom *g, const GEOSCoverageCl
     if (!polygon_counts) abort();
     Answer answer = { 0 };
     Geom *result = NULL;
-    if (geos_coverage_clean(COVER(cover), snap, params->gap, (uint64_t)params->rule, polygon_counts, cover.element_count, TO(&answer))) {
+    uint64_t done;
+    QUIETLY(done = geos_coverage_clean(COVER(cover), snap, params->gap, (uint64_t)params->rule, polygon_counts, cover.element_count, TO(&answer)));
+    if (done) {
         Geom **children = room((cover.element_count + 1) * sizeof *children);
         uint32_t at = 0;
         for (size_t i = 0; i < cover.element_count; i++) {

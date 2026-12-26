@@ -24,11 +24,13 @@ static double to_point(const Shape *a, const double *p, double enough, double ou
         take_nearer(sqrt(dx * dx + dy * dy), ends, &nearest, out);
     }
     if (a->areas.point_count && !(nearest <= enough)) {
-        double distance = geos_distance_to_point(LAYER(a->areas), &a->box, 1, 1, p[0], p[1], enough, ends, 4);
+        double distance;
+        QUIETLY(distance = geos_distance_to_point(LAYER(a->areas), &a->box, 1, 1, p[0], p[1], enough, ends, 4));
         take_nearer(distance, ends, &nearest, out);
     }
     if (a->lines.point_count && !(nearest <= enough)) {
-        double distance = geos_distance_to_point(LAYER(a->lines), &a->box, 1, 0, p[0], p[1], enough, ends, 4);
+        double distance;
+        QUIETLY(distance = geos_distance_to_point(LAYER(a->lines), &a->box, 1, 0, p[0], p[1], enough, ends, 4));
         take_nearer(distance, ends, &nearest, out);
     }
     return nearest;
@@ -55,7 +57,9 @@ static double apart(const Geom *a, const Geom *b, double enough, double ends[4])
         swap_ends(ends);
         return distance;
     }
-    return geos_distance(SHAPE(shape_with_dots(a)), SHAPE(shape_with_dots(b)), enough, ends, 4);
+    double distance;
+    QUIETLY(distance = geos_distance(SHAPE(shape_with_dots(a)), SHAPE(shape_with_dots(b)), enough, ends, 4));
+    return distance;
 }
 
 API int GEOSDistance_r(H h, const Geom *a, const Geom *b, double *answer) {
@@ -126,7 +130,8 @@ static uint64_t pieces_of(H h, double fraction) {
 
 static int hausdorff(H h, const Geom *a, const Geom *b, uint64_t pieces, double *answer) {
     if (!pieces) return 0;
-    *answer = is_empty(a) || is_empty(b) ? 0 : geos_hausdorff(SHAPE(shape_with_dots(a)), SHAPE(shape_with_dots(b)), pieces);
+    *answer = 0;
+    if (!is_empty(a) && !is_empty(b)) QUIETLY(*answer = geos_hausdorff(SHAPE(shape_with_dots(a)), SHAPE(shape_with_dots(b)), pieces));
     return !trapped(h);
 }
 API int GEOSHausdorffDistance_r(H h, const Geom *a, const Geom *b, double *answer) { NO_CURVES(h, a, 0); NO_CURVES(h, b, 0); return hausdorff(h, a, b, 1, answer); }
@@ -218,7 +223,8 @@ API double GEOSProject_r(H h, const Geom *g, const Geom *p) {
     if (is_empty(g) || !p->count) return 0;
     void *made;
     Layer tracks = tracks_of(g, &made);
-    double along = geos_project(LAYER(tracks), p->xy[0], p->xy[1]);
+    double along;
+    QUIETLY(along = geos_project(LAYER(tracks), p->xy[0], p->xy[1]));
     free(made);
     return trapped(h) ? -1 : along;
 }

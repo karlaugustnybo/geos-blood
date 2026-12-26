@@ -189,7 +189,8 @@ static Geom *snap(H h, const Geom *g, const Targets *to);
 static Geom *snap_leaf(H h, const Geom *g, const Targets *to) {
     size_t most = g->count + to->points->count;
     uint64_t *origins = room(most * sizeof *origins);
-    uint64_t count = geos_snap((const Point *)g->xy, g->count, (const Point *)to->points->xy, to->points->count, to->tolerance, origins, most);
+    uint64_t count;
+    QUIETLY(count = geos_snap((const Point *)g->xy, g->count, (const Point *)to->points->xy, to->points->count, to->tolerance, origins, most));
     if (!count--) { trapped(h); free(origins); return NULL; }
     bool has_z = g->has_z || to->points->has_z;
     Geom *line = leaf_new(g->type, (uint32_t)count, has_z, g->has_m);

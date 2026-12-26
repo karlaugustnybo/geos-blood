@@ -290,7 +290,15 @@ priv fn compare_edge(
         if c == d || !boxes_meet(bounds, box_of_segment(c, d)) { continue }
         match segment_contact(p, q, c, d) {
             .Apart => { continue }
-            .Cross => { mark_crossing(a_kind, b_kind, p, q, c, d, mut work) }
+            .Cross => {
+                if !crossing_is_known(a_kind, b_kind, work.cells) {
+                    if corner_at_crossing(a_layer, b_layer, a_kind, b_kind, p, q, c, d) is .Some(corner) {
+                        mark_around(a, b, corner, mut work)
+                    } else {
+                        mark_crossing(a_kind, b_kind, p, q, c, d, mut work)
+                    }
+                }
+            }
             .Touch => {
                 // Each edge answers for its start, and the last one of an open line for its end too.
                 let q_is_mine = is_open_end(a_layer, run.ring, q)
@@ -359,6 +367,44 @@ priv fn first_from(points: [Point], x: f64) -> u64 {
         if points[middle].x < x { low = middle + 1 } else { high = middle }
     }
     low
+}
+
+/// Whether a crossing of these kinds of edges has nothing to add.
+@inline
+priv fn crossing_is_known(a_kind: u64, b_kind: u64, cells: [i32; 9]) -> bool {
+    if a_kind == LINE_KIND && b_kind == LINE_KIND { return cells[0] >= 0 }
+    if a_kind == AREA_KIND && b_kind == AREA_KIND {
+        // The least of what one crossing marks.
+        return cells[0] == 2 && cells[1] >= 1 && cells[2] == 2 && cells[3] >= 1 && cells[4] >= 0 && cells[5] >= 1 && cells[6] == 2 && cells[7] >= 1
+    }
+    if a_kind == LINE_KIND { return cells[0] >= 1 && cells[1] >= 0 && cells[2] >= 1 && cells[6] == 2 && cells[7] >= 1 };
+    cells[0] >= 1 && cells[3] >= 0 && cells[6] >= 1 && cells[2] == 2 && cells[5] >= 1
+}
+
+/// Where edges pq and cd cross between their ends, another ring of the same geometry may have a corner. Then what is
+/// behind the edge may be in that ring's polygon or hole.
+priv fn corner_at_crossing(a_layer: Area, b_layer: Area, a_kind: u64, b_kind: u64, p: Point, q: Point, c: Point, d: Point) -> Option<Point> {
+    let near = box_common(box_of_segment(p, q), box_of_segment(c, d))
+    if a_kind == AREA_KIND {
+        if corner_on_both(a_layer, near, p, q, c, d) is .Some(corner) { return .Some(corner) }
+    }
+    if b_kind == AREA_KIND { return corner_on_both(b_layer, near, p, q, c, d) };
+    .None
+}
+
+priv fn corner_on_both(layer: Area, near: Box, p: Point, q: Point, c: Point, d: Point) -> Option<Point> {
+    let (first, end) = layer.ring_range()
+    if end - first < 2 { return .None }
+    let cursor = layer.cursor(near)
+    while layer.next(mut cursor) is .Some(run) {
+        let edges = layer.edges_near(run, near)
+        while edges != 0 {
+            let corner = layer.points[run.start + edges.trailing_zeros()]
+            edges = edges & (edges - 1)
+            if on_segment(corner, p, q) && on_segment(corner, c, d) { return .Some(corner) }
+        }
+    };
+    .None
 }
 
 /// Edges pq and cd cross between their ends.

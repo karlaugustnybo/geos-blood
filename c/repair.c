@@ -14,7 +14,7 @@ API int GEOSMakeValidParams_setKeepCollapsed_r(H, GEOSMakeValidParams *, int);
 API int GEOSMakeValidParams_setMethod_r(H, GEOSMakeValidParams *, int);
 API Geom *GEOSMakeValid_r(H, const Geom *);
 API Geom *GEOSMakeValidWithParams_r(H, const Geom *, const GEOSMakeValidParams *);
-char GEOSIntersects_r(H, const Geom *, const Geom *);
+char GEOSDistanceWithin_r(H, const Geom *, const Geom *, double);
 Geom *GEOSBuildArea_r(H, const Geom *);
 Geom *GEOSNode_r(H, const Geom *);
 Geom *GEOSUnaryUnion_r(H, const Geom *);
@@ -238,12 +238,15 @@ static Geom *shell_without_holes(H h, const Geom *g, bool keeps) {
     }
     geom_free(ring);
     Bag shells = { 0 }, holes = { 0 };
+    // Where a ring crosses itself is rounded, which may part a hole from the shell it touches.
+    const Box *box = &shape_of(shell)->box;
+    double rounding = 4 * DBL_EPSILON * fmax(fmax(fabs(box->min_x), fabs(box->max_x)), fmax(fabs(box->min_y), fabs(box->max_y)));
     for (uint32_t i = 1; i < g->parts; i++) {
         ring = clean_line(g, g->offsets[i], g->offsets[i + 1], true);
         if (!ring) continue;
         Geom *hole = ring->count >= 4 ? area_of(h, ring) : empty_new(POLYGON);
         geom_free(ring);
-        char meets = hole && !is_empty(hole) ? GEOSIntersects_r(h, shell, hole) : 0;
+        char meets = hole && !is_empty(hole) ? GEOSDistanceWithin_r(h, shell, hole, rounding) : 0;
         if (!hole || meets == 2) {
             geom_free(hole); geom_free(shell);
             bag_drop(&shells); bag_drop(&holes);

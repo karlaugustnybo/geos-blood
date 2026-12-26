@@ -201,7 +201,7 @@ API Geom *GEOSMaximumInscribedCircle_r(H h, const Geom *g, double tolerance) {
     const Shape *shape = shape_of(g);
     if (!shape->finite) { fail(h, "IllegalArgumentException: Input has coordinates that are not finite"); return NULL; }
     Geom *line = leaf_new(LINE, 2, false, false);
-    geos_widest_circle(LAYER(shape->areas), &shape->box, 1, tolerance, line->xy, 2);
+    QUIETLY(geos_widest_circle(LAYER(shape->areas), &shape->box, 1, tolerance, line->xy, 2));
     return answer(h, g, line);
 }
 
@@ -226,7 +226,7 @@ API Geom *GEOSLargestEmptyCircle_r(H h, const Geom *g, const Geom *boundary, dou
     } else {
         const Shape *area = shape_of(within);
         line = leaf_new(LINE, 2, false, false);
-        geos_emptiest_circle(SHAPE(shape), LAYER(area->areas), &area->box, 1, tolerance, line->xy, 2);
+        QUIETLY(geos_emptiest_circle(SHAPE(shape), LAYER(area->areas), &area->box, 1, tolerance, line->xy, 2));
     }
     if (hull) geom_free(hull);
     return answer(h, g, line);

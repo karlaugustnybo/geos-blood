@@ -4,6 +4,7 @@
 
 #include <math.h>
 #include <fenv.h>
+#include <float.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -48,14 +49,18 @@ typedef Geom GEOSGeometry;
 typedef Geom GEOSCoordSequence;
 
 struct GEOSGeom_t {
-    double *xy, *z, *m;
+    // What answers about boxes need comes first, to read few cache lines: a large array of geometries is not in the cache.
+    Box box;
+    atomic_int box_state; ///< 0 unknown, 1 finite, 2 with NaN or infinities.
+    int32_t type;
+    double *xy;
     uint32_t count;       ///< Points in xy, for a polygon those of all rings.
     uint32_t parts;       ///< Rings of a polygon, children of a collection.
-    int32_t type;
-    int32_t srid;
     bool has_z, has_m;
     bool curved;          ///< Has arcs, or a type that may have them. Those are kept, read and written, and no more.
     bool is_view;         ///< A ring within its polygon, which owns the memory.
+    int32_t srid;
+    double *z, *m;
     double grid;
     void *user;
     Geom *rings;          ///< A polygon's own, in the same block.
@@ -63,8 +68,6 @@ struct GEOSGeom_t {
     Geom **children;
     uint64_t one[2];      ///< The offsets of the only element: 0 and the number of rings.
     uint64_t span[2];     ///< The offsets of the only sequence.
-    Box box;
-    atomic_int box_state; ///< 0 unknown, 1 finite, 2 with NaN or infinities.
     _Atomic(Shape *) shape;
 };
 

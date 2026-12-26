@@ -8,82 +8,82 @@ the times include what Shapely itself costs, which is the same for both. Measure
 
 | Average speedup | Cases | Geometric mean | Median | Lowest | Highest |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **All** | 102 | 4.3x | 3.3x | 1.00x | 1730x |
-| Overlay | 14 | 4.2x | 4.7x | 1.39x | 15.0x |
-| Union of many | 6 | 5.7x | 5.5x | 1.96x | 30x |
-| Predicates | 17 | 6.5x | 3.8x | 1.34x | 1648x |
-| Distance | 9 | 10.8x | 13.8x | 1.15x | 1730x |
-| Buffer | 9 | 2.6x | 2.4x | 1.27x | 4.6x |
-| Index | 8 | 2.3x | 2.2x | 1.28x | 5.7x |
-| Shape | 22 | 3.1x | 2.9x | 1.00x | 16.4x |
-| Lines | 8 | 4.2x | 2.9x | 1.19x | 76x |
-| Reading and writing | 9 | 4.6x | 3.4x | 2.4x | 27x |
+| **All** | 102 | 4.3x | 3.4x | 0.99x | 1738x |
+| Overlay | 14 | 4.3x | 4.7x | 1.39x | 15.1x |
+| Union of many | 6 | 5.8x | 5.5x | 1.98x | 30x |
+| Predicates | 17 | 6.6x | 3.8x | 1.45x | 1678x |
+| Distance | 9 | 10.8x | 13.7x | 1.18x | 1738x |
+| Buffer | 9 | 2.6x | 2.4x | 1.28x | 4.7x |
+| Index | 8 | 2.4x | 2.1x | 1.30x | 5.7x |
+| Shape | 22 | 3.1x | 2.9x | 0.99x | 16.7x |
+| Lines | 8 | 4.2x | 2.9x | 1.18x | 76x |
+| Reading and writing | 9 | 4.6x | 3.4x | 2.45x | 27x |
 
 ### Overlay
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| intersection, 1,000 small pairs | 11.7 ms | 2.2 ms | 5.2x |
-| intersection, 1,000 pairs of squares | 209 µs | 112 µs | 1.87x |
-| union, 1,000 small pairs | 11.8 ms | 2.3 ms | 5.2x |
-| difference, 1,000 small pairs | 12.3 ms | 2.4 ms | 5.2x |
-| intersection, 1,000 points each | 275 µs | 26.9 µs | 10.2x |
-| symmetric difference, 1,000 points each | 274 µs | 30.9 µs | 8.9x |
-| intersection, 50,000 points each | 16.4 ms | 1.1 ms | 15.0x |
-| union, 50,000 points each | 15.8 ms | 1.1 ms | 14.2x |
-| large polygon cut by 1,000 squares | 375 µs | 208 µs | 1.80x |
-| line cut by polygon | 709 µs | 511 µs | 1.39x |
-| line over line, 1,000 points each | 1.9 ms | 871 µs | 2.1x |
-| intersection on a grid | 973 µs | 348 µs | 2.8x |
-| clip by box, 1,000 small | 406 µs | 207 µs | 1.96x |
-| clip by box, 50,000 points | 376 µs | 89.3 µs | 4.2x |
+| intersection, 1,000 small pairs | 11.8 ms | 2.3 ms | 5.2x |
+| intersection, 1,000 pairs of squares | 211 µs | 112 µs | 1.88x |
+| union, 1,000 small pairs | 11.6 ms | 2.3 ms | 5.1x |
+| difference, 1,000 small pairs | 12.1 ms | 2.4 ms | 5.1x |
+| intersection, 1,000 points each | 274 µs | 26.8 µs | 10.2x |
+| symmetric difference, 1,000 points each | 273 µs | 30.9 µs | 8.8x |
+| intersection, 50,000 points each | 16.4 ms | 1.1 ms | 15.1x |
+| union, 50,000 points each | 16.0 ms | 1.1 ms | 14.4x |
+| large polygon cut by 1,000 squares | 379 µs | 209 µs | 1.81x |
+| line cut by polygon | 710 µs | 510 µs | 1.39x |
+| line over line, 1,000 points each | 1.9 ms | 874 µs | 2.2x |
+| intersection on a grid | 976 µs | 348 µs | 2.8x |
+| clip by box, 1,000 small | 414 µs | 209 µs | 1.98x |
+| clip by box, 50,000 points | 383 µs | 89.3 µs | 4.3x |
 
 ### Union of many
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| 400 discs | 9.6 ms | 2.8 ms | 3.4x |
-| 1,000 small polygons | 49.1 ms | 1.7 ms | 30x |
-| 1,600 grid cells | 19.3 ms | 3.4 ms | 5.7x |
-| 2,000 parcels | 34.1 ms | 6.0 ms | 5.7x |
-| 2,000 parcels, as coverage | 1.2 ms | 592 µs | 1.96x |
-| 80 crossing streets | 3.0 ms | 578 µs | 5.3x |
+| 400 discs | 9.7 ms | 2.8 ms | 3.5x |
+| 1,000 small polygons | 49.9 ms | 1.7 ms | 30x |
+| 1,600 grid cells | 19.6 ms | 3.4 ms | 5.8x |
+| 2,000 parcels | 34.7 ms | 6.0 ms | 5.7x |
+| 2,000 parcels, as coverage | 1.2 ms | 594 µs | 1.98x |
+| 80 crossing streets | 3.1 ms | 579 µs | 5.4x |
 
 ### Predicates
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| intersects, 1,000 small pairs | 414 µs | 110 µs | 3.8x |
-| intersects, 1,000 far pairs | 15.3 µs | 11.4 µs | 1.34x |
-| contains, 1,000 points in a polygon of 1,000 | 2.5 ms | 39.6 µs | 63x |
-| contains, same, prepared | 82.0 µs | 39.6 µs | 2.1x |
-| contains, 1,000 points in a polygon of 50,000, prepared | 145 µs | 47.6 µs | 3.0x |
-| contains_xy, 1,000 points, prepared | 130 µs | 52.4 µs | 2.5x |
-| touches, 1,000 small pairs | 407 µs | 215 µs | 1.89x |
-| overlaps, 1,000 small pairs | 3.6 ms | 392 µs | 9.1x |
-| crosses, 1,000 line pairs | 232 µs | 37.3 µs | 6.2x |
-| within, 1,000 small in a large, prepared | 16.1 µs | 11.2 µs | 1.44x |
-| relate, 1,000 small pairs | 4.8 ms | 687 µs | 7.0x |
-| relate, 1,000 points each | 34.1 µs | 5.0 µs | 6.9x |
-| equals, 50,000 points | 34.8 ms | 21.1 µs | 1648x |
-| is_valid, 1,000 small | 815 µs | 246 µs | 3.3x |
-| is_valid, 50,000 points | 3.1 ms | 379 µs | 8.3x |
+| intersects, 1,000 small pairs | 421 µs | 110 µs | 3.8x |
+| intersects, 1,000 far pairs | 15.2 µs | 10.3 µs | 1.48x |
+| contains, 1,000 points in a polygon of 1,000 | 2.6 ms | 40.3 µs | 63x |
+| contains, same, prepared | 82.5 µs | 39.9 µs | 2.1x |
+| contains, 1,000 points in a polygon of 50,000, prepared | 146 µs | 48.1 µs | 3.0x |
+| contains_xy, 1,000 points, prepared | 133 µs | 52.2 µs | 2.5x |
+| touches, 1,000 small pairs | 415 µs | 216 µs | 1.92x |
+| overlaps, 1,000 small pairs | 3.5 ms | 399 µs | 8.9x |
+| crosses, 1,000 line pairs | 237 µs | 36.5 µs | 6.5x |
+| within, 1,000 small in a large, prepared | 16.1 µs | 11.1 µs | 1.45x |
+| relate, 1,000 small pairs | 4.8 ms | 689 µs | 7.0x |
+| relate, 1,000 points each | 34.8 µs | 4.9 µs | 7.1x |
+| equals, 50,000 points | 35.4 ms | 21.1 µs | 1678x |
+| is_valid, 1,000 small | 828 µs | 245 µs | 3.4x |
+| is_valid, 50,000 points | 3.2 ms | 379 µs | 8.4x |
 | is_simple, 1,000 lines | 1.0 ms | 401 µs | 2.6x |
-| is_simple, 20,000 points | 2.6 ms | 172 µs | 15.1x |
+| is_simple, 20,000 points | 2.6 ms | 172 µs | 15.4x |
 
 ### Distance
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| 1,000 small pairs | 790 µs | 551 µs | 1.43x |
-| 1,000 point pairs | 20.0 µs | 16.7 µs | 1.20x |
-| 1,000 points to a polygon of 1,000 | 4.4 ms | 313 µs | 13.9x |
-| same, prepared | 4.3 ms | 313 µs | 13.8x |
-| 50,000 points to 50,000 | 874 ms | 505 µs | 1730x |
-| Hausdorff, 1,000 points each | 11.6 ms | 302 µs | 38x |
+| 1,000 small pairs | 802 µs | 563 µs | 1.42x |
+| 1,000 point pairs | 20.4 µs | 16.3 µs | 1.25x |
+| 1,000 points to a polygon of 1,000 | 4.4 ms | 317 µs | 13.7x |
+| same, prepared | 4.3 ms | 317 µs | 13.7x |
+| 50,000 points to 50,000 | 873 ms | 502 µs | 1738x |
+| Hausdorff, 1,000 points each | 11.5 ms | 301 µs | 38x |
 | Fréchet, 1,000 points each | 203 ms | 3.8 ms | 54x |
-| dwithin, 1,000 small pairs | 21.2 µs | 18.4 µs | 1.15x |
-| shortest line, 1,000 small pairs | 922 µs | 632 µs | 1.46x |
+| dwithin, 1,000 small pairs | 21.6 µs | 18.2 µs | 1.18x |
+| shortest line, 1,000 small pairs | 938 µs | 638 µs | 1.47x |
 
 ### Buffer
 
@@ -91,80 +91,80 @@ the times include what Shapely itself costs, which is the same for both. Measure
 | --- | ---: | ---: | ---: |
 | 1,000 points | 4.0 ms | 1.7 ms | 2.4x |
 | 1,000 small polygons | 7.2 ms | 3.0 ms | 2.4x |
-| 1,000 short lines | 28.1 ms | 8.5 ms | 3.3x |
-| polygon of 1,000 points | 2.2 ms | 477 µs | 4.6x |
-| polygon of 50,000 points | 107 ms | 48.9 ms | 2.2x |
-| polygon of 50,000 points, inward | 117 ms | 51.9 ms | 2.2x |
-| line of 1,000 points | 23.0 ms | 6.8 ms | 3.4x |
-| offset curve, 1,000 short lines | 39.4 ms | 15.9 ms | 2.5x |
-| offset curve, 20,000 points | 65.5 ms | 51.6 ms | 1.27x |
+| 1,000 short lines | 28.6 ms | 8.5 ms | 3.4x |
+| polygon of 1,000 points | 2.2 ms | 477 µs | 4.7x |
+| polygon of 50,000 points | 107 ms | 49.4 ms | 2.2x |
+| polygon of 50,000 points, inward | 117 ms | 52.4 ms | 2.2x |
+| line of 1,000 points | 23.3 ms | 6.8 ms | 3.4x |
+| offset curve, 1,000 short lines | 39.9 ms | 15.9 ms | 2.5x |
+| offset curve, 20,000 points | 66.6 ms | 52.2 ms | 1.28x |
 
 ### Index
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| build, 1,000 polygons | 35.5 µs | 27.8 µs | 1.28x |
-| boxes, 1,000 queries | 199 µs | 150 µs | 1.33x |
-| intersects, 1,000 queries | 2.5 ms | 518 µs | 4.8x |
-| intersects, 1,000 line queries | 3.3 ms | 1.3 ms | 2.6x |
-| contains, polygons with points | 226 µs | 140 µs | 1.61x |
-| nearest, 1,000 queries | 15.0 ms | 2.6 ms | 5.7x |
-| nearest point, 1,000 queries | 668 µs | 363 µs | 1.84x |
-| within distance, 1,000 queries | 1.4 ms | 546 µs | 2.5x |
+| build, 1,000 polygons | 35.5 µs | 27.2 µs | 1.30x |
+| boxes, 1,000 queries | 200 µs | 146 µs | 1.37x |
+| intersects, 1,000 queries | 2.5 ms | 536 µs | 4.7x |
+| intersects, 1,000 line queries | 3.4 ms | 1.3 ms | 2.6x |
+| contains, polygons with points | 231 µs | 140 µs | 1.64x |
+| nearest, 1,000 queries | 15.2 ms | 2.7 ms | 5.7x |
+| nearest point, 1,000 queries | 665 µs | 364 µs | 1.83x |
+| within distance, 1,000 queries | 1.4 ms | 556 µs | 2.5x |
 
 ### Shape
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| area, 1,000 small | 10.9 µs | 11.0 µs | 1.00x |
-| length, 1,000 small | 11.7 µs | 10.6 µs | 1.10x |
-| centroid, 1,000 small | 265 µs | 158 µs | 1.68x |
-| centroid, 50,000 points | 352 µs | 48.7 µs | 7.2x |
-| bounds, 1,000 small | 11.0 µs | 8.3 µs | 1.33x |
-| convex hull, 1,000 small | 1.3 ms | 465 µs | 2.9x |
-| convex hull, 20,000 points | 854 µs | 418 µs | 2.0x |
+| area, 1,000 small | 10.9 µs | 11.0 µs | 0.99x |
+| length, 1,000 small | 11.8 µs | 11.3 µs | 1.04x |
+| centroid, 1,000 small | 265 µs | 159 µs | 1.67x |
+| centroid, 50,000 points | 359 µs | 48.7 µs | 7.4x |
+| bounds, 1,000 small | 11.0 µs | 8.1 µs | 1.35x |
+| convex hull, 1,000 small | 1.4 ms | 467 µs | 2.9x |
+| convex hull, 20,000 points | 853 µs | 421 µs | 2.0x |
 | concave hull, 20,000 points | 28.3 ms | 9.5 ms | 3.0x |
-| smallest rectangle, 1,000 small | 2.5 ms | 571 µs | 4.4x |
-| smallest circle, 1,000 small | 5.9 ms | 815 µs | 7.2x |
-| largest circle inside, 1,000 points | 130 µs | 27.3 µs | 4.8x |
+| smallest rectangle, 1,000 small | 2.5 ms | 573 µs | 4.4x |
+| smallest circle, 1,000 small | 5.8 ms | 817 µs | 7.1x |
+| largest circle inside, 1,000 points | 135 µs | 27.3 µs | 5.0x |
 | point on surface, 1,000 small | 218 µs | 108 µs | 2.0x |
-| Delaunay triangles, 20,000 points | 24.7 ms | 11.7 ms | 2.1x |
-| Voronoi cells, 20,000 points | 33.6 ms | 12.2 ms | 2.7x |
-| triangles in a polygon of 1,000 | 1.5 ms | 444 µs | 3.3x |
-| simplify, 50,000 points | 20.1 ms | 1.2 ms | 16.4x |
-| simplify, not keeping topology | 1.3 ms | 977 µs | 1.36x |
-| simplify coverage, 2,000 parcels | 9.1 ms | 1.2 ms | 7.5x |
-| make valid, star of 101 points | 3.3 s | 240 ms | 13.7x |
-| make valid, 1,000 small | 1.0 ms | 349 µs | 2.9x |
-| round to a grid, 1,000 points | 672 µs | 183 µs | 3.7x |
-| normalize, 1,000 small | 306 µs | 212 µs | 1.45x |
+| Delaunay triangles, 20,000 points | 24.6 ms | 11.7 ms | 2.1x |
+| Voronoi cells, 20,000 points | 33.6 ms | 12.2 ms | 2.8x |
+| triangles in a polygon of 1,000 | 1.5 ms | 443 µs | 3.4x |
+| simplify, 50,000 points | 20.5 ms | 1.2 ms | 16.7x |
+| simplify, not keeping topology | 1.4 ms | 977 µs | 1.39x |
+| simplify coverage, 2,000 parcels | 9.3 ms | 1.2 ms | 7.7x |
+| make valid, star of 101 points | 3.3 s | 239 ms | 13.8x |
+| make valid, 1,000 small | 1.0 ms | 352 µs | 2.8x |
+| round to a grid, 1,000 points | 668 µs | 182 µs | 3.7x |
+| normalize, 1,000 small | 311 µs | 213 µs | 1.46x |
 
 ### Lines
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| node 80 crossing streets | 3.6 ms | 562 µs | 6.3x |
-| polygonize the streets | 3.9 ms | 2.0 ms | 1.92x |
-| merge the streets | 1.9 ms | 484 µs | 3.9x |
-| point along, 1,000 lines | 192 µs | 154 µs | 1.25x |
-| place along, 1,000 lines | 249 µs | 142 µs | 1.76x |
-| snap, 1,000 small pairs | 1.9 ms | 1.6 ms | 1.19x |
-| segmentize, 1,000 small | 3.2 ms | 306 µs | 10.4x |
-| shared paths, 1,000 points | 393 ms | 5.2 ms | 76x |
+| node 80 crossing streets | 3.6 ms | 569 µs | 6.4x |
+| polygonize the streets | 3.9 ms | 2.0 ms | 1.93x |
+| merge the streets | 1.9 ms | 478 µs | 3.9x |
+| point along, 1,000 lines | 193 µs | 156 µs | 1.24x |
+| place along, 1,000 lines | 246 µs | 146 µs | 1.68x |
+| snap, 1,000 small pairs | 1.9 ms | 1.6 ms | 1.18x |
+| segmentize, 1,000 small | 3.2 ms | 307 µs | 10.3x |
+| shared paths, 1,000 points | 394 ms | 5.2 ms | 76x |
 
 ### Reading and writing
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| from WKB, 1,000 small | 287 µs | 118 µs | 2.4x |
-| from WKB, 50,000 points | 393 µs | 14.5 µs | 27x |
-| to WKB, 1,000 small | 649 µs | 56.5 µs | 11.5x |
-| from WKT, 1,000 small | 1.8 ms | 517 µs | 3.4x |
+| from WKB, 1,000 small | 287 µs | 117 µs | 2.4x |
+| from WKB, 50,000 points | 393 µs | 14.3 µs | 27x |
+| to WKB, 1,000 small | 651 µs | 56.2 µs | 11.6x |
+| from WKT, 1,000 small | 1.8 ms | 515 µs | 3.4x |
 | from WKT, 50,000 points | 4.8 ms | 1.9 ms | 2.6x |
-| to WKT, 1,000 small | 2.0 ms | 529 µs | 3.7x |
-| to WKT, 50,000 points | 5.7 ms | 1.3 ms | 4.3x |
+| to WKT, 1,000 small | 2.0 ms | 523 µs | 3.7x |
+| to WKT, 50,000 points | 5.7 ms | 1.3 ms | 4.2x |
 | from GeoJSON, 50,000 points | 20.7 ms | 6.2 ms | 3.4x |
-| to GeoJSON, 50,000 points | 11.3 ms | 4.4 ms | 2.6x |
+| to GeoJSON, 50,000 points | 11.4 ms | 4.4 ms | 2.6x |
 
 ## The batch interface, against Shapely
 

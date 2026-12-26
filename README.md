@@ -15,22 +15,22 @@ Some rules follow JTS, which GEOS descends from; [NOTICE](NOTICE) says where.
 ## Speed
 
 Shapely on geos-blood against the same Shapely on GEOS 3.14.1. Over 102 benchmarks the speedup is 4.3x on average (geometric
-mean; the median is 3.3x), and the lowest is a tie.
+mean; the median is 3.4x), and the lowest is a tie.
 
 | Task | GEOS | geos-blood | Speedup |
 | --- | ---: | ---: | ---: |
-| Distance between two outlines of 50,000 points | 874 ms | 505 µs | **1730x** |
-| Are 1,000 points in a polygon of 1,000? | 2.5 ms | 39.6 µs | **63x** |
-| Union of 1,000 small polygons | 49.1 ms | 1.7 ms | **30x** |
-| Intersection of two 50,000-point polygons | 16.4 ms | 1.1 ms | **15.0x** |
-| Simplify 50,000 points | 20.1 ms | 1.2 ms | **16.4x** |
-| Is a 50,000-point polygon valid? | 3.1 ms | 379 µs | **8.3x** |
-| Merge 2,000 parcels | 34.1 ms | 6.0 ms | **5.7x** |
-| Intersection of 1,000 small pairs | 11.7 ms | 2.2 ms | **5.2x** |
-| Write 50,000 points as WKT | 5.7 ms | 1.3 ms | **4.3x** |
-| Do 1,000 small pairs intersect? | 414 µs | 110 µs | **3.8x** |
-| Buffer around 50,000 points | 107 ms | 48.9 ms | **2.2x** |
-| Area of 1,000 small polygons | 10.9 µs | 11.0 µs | **1.00x** |
+| Distance between two outlines of 50,000 points | 873 ms | 502 µs | **1738x** |
+| Are 1,000 points in a polygon of 1,000? | 2.6 ms | 40.3 µs | **63x** |
+| Union of 1,000 small polygons | 49.9 ms | 1.7 ms | **30x** |
+| Intersection of two 50,000-point polygons | 16.4 ms | 1.1 ms | **15.1x** |
+| Simplify 50,000 points | 20.5 ms | 1.2 ms | **16.7x** |
+| Is a 50,000-point polygon valid? | 3.2 ms | 379 µs | **8.4x** |
+| Merge 2,000 parcels | 34.7 ms | 6.0 ms | **5.7x** |
+| Intersection of 1,000 small pairs | 11.8 ms | 2.3 ms | **5.2x** |
+| Write 50,000 points as WKT | 5.7 ms | 1.3 ms | **4.2x** |
+| Do 1,000 small pairs intersect? | 421 µs | 110 µs | **3.8x** |
+| Buffer around 50,000 points | 107 ms | 49.4 ms | **2.2x** |
+| Area of 1,000 small polygons | 10.9 µs | 11.0 µs | **0.99x** |
 
 One thread on an Apple M1. The times include Shapely's own share, which is the same on both sides and most of the last row.
 [BENCHMARKS.md](BENCHMARKS.md) has every case.
@@ -58,23 +58,30 @@ older ones.
 
 ## Is it correct?
 
-- Shapely's own tests: 6,808 pass and 7 fail, which are the first and last of the differences below.
-- `tests/answers.py` asks both libraries 73 questions about 3,000 seeded cases each. Predicates, relations, reading, writing and
-  index results are all the same, and so are measures to rounding. Up to 3 in 3,000 buffers or offset curves differ, around
-  borders that cross themselves.
-- Predicates and validity are decided exactly. Over 60,000 random pairs, 346 relations differ from GEOS. 291 of those have
-  invalid input. Of the other 55, exact arithmetic sides with this library in all but one, which is not settled.
+- Shapely's own tests: 6,808 pass and 7 fail, which are the Voronoi cells and the equally near items below.
+- `tests/answers.py` asks both libraries 76 questions, most about 3,000 seeded cases each. Predicates, relations, reading,
+  writing and index results are all the same, and so are measures to rounding. Up to 3 in 3,000 buffers or offset curves differ,
+  by strips about 1e-7 wide where a border crosses itself.
+- Predicates and validity are decided exactly. Over 60,000 random pairs of valid input, 69 relations differ from GEOS, and
+  exact arithmetic sides with this library in all. One gap is known: a collection that mixes lines and areas can get a wrong
+  relation where a line passes through a corner that rounding put beside it.
+- Of 60,000 random polygons and lines clipped to boxes, this library got none wrong. GEOS got 3 wrong and made about 200 invalid.
 
 ### Where it differs from GEOS
 
-- **Voronoi cells with a tolerance** are made. GEOS fails with an error, and five of Shapely's tests expect that.
+- **Voronoi cells with a tolerance** are made for ordinary input where GEOS fails with an error. Five of Shapely's tests expect
+  the error.
 - **Fréchet distance and the boundary of several lines** are right where GEOS is not: against brute force, GEOS was wrong in 42 of
   545 distances, and this library in none.
+- **Disjoint** is true in GEOS for a line without length and a line that it touches, though the two also intersect. Not here.
 - **Curves** are read, written, counted and measured. For anything more this library answers with an error, where GEOS
   crashed in 38 of the calls tried.
-- **Contested slivers**: when a coverage is cleaned, about 3% of outcomes give an overlap or a gap to another neighbour. The total
-  area is the same.
-- **Repair by the structure method** differs in about 1% of random invalid polygons on whole-number coordinates.
+- **Contested slivers**: when a coverage is cleaned, an overlap or a gap goes to the neighbour the chosen rule names. If several
+  touch, the outcome depends on which is given out first, and GEOS does not document its order. About 3% of outcomes differ with
+  ordinary overlaps, 20% with heavy ones. The pieces and the total area are the same.
+- **Repair by the structure method** gives valid polygons in all of 24,000 random cases, where 465 from GEOS were not valid.
+- **Simplifying** leaves out spikes without width that GEOS keeps when topology is not kept. When it is, 11 of 60,000 random pairs of
+  rings, most of which cross, come out with other points.
 - **Single-sided buffers, NaN coordinates and hulls of polygons** differ in some odd cases, on purpose.
 - **Written numbers** differ from GEOS in the last digit for 0.7% of random numbers. All read back to the same number.
 - **Interrupting** a call takes effect when the running algorithm is done, not in the middle of it.

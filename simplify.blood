@@ -97,6 +97,7 @@ priv const RUN: u64 = 8
 @derive(Copy)
 priv struct Skip {
     from: u32
+    to: u32
     next: u32
 }
 
@@ -144,10 +145,9 @@ priv fn Web.new(move points: Vec<Point>, is_last: Vec<bool>) -> Web {
     Web { points: points, ends: ends, boxes: boxes, levels: levels, lists: lists, skips: [] }
 }
 
-/// Put one segment in the place of those between two points, which are gone. `first..last` are all points it stands
-/// for, more than between its ends if it goes over the start of a ring.
-priv fn Web.replace(mut web: Web, from: u64, to: u64, first: u64, last: u64) {
-    web.ends[from] = to.to_u32()
+/// Add a segment that skips points. `first..last` are all points it stands for, more than between its ends if it goes
+/// over the start of a ring.
+priv fn Web.skip(mut web: Web, from: u64, to: u64, first: u64, last: u64) {
     let level = 0u64
     let a = first / RUN
     let b = (last - 1) / RUN
@@ -158,7 +158,7 @@ priv fn Web.replace(mut web: Web, from: u64, to: u64, first: u64, last: u64) {
         level += 1
     }
     let node = web.levels[level] + a
-    web.skips.push(Skip { from: from.to_u32(), next: web.lists[node] })
+    web.skips.push(Skip { from: from.to_u32(), to: to.to_u32(), next: web.lists[node] })
     web.lists[node] = web.skips.len().to_u32() - 1
 }
 
@@ -200,17 +200,16 @@ priv fn Web.is_blocked(web: Web, a: Point, b: Point, first: u64, last: u64, mut 
             let entry = web.skips[skip.to_u64()]
             skip = entry.next
             let from = entry.from.to_u64()
-            let to = web.ends[from]
-            if to == NO_POINT || (from >= first && from < last) { continue }
-            if is_in_the_way(web.points[from], web.points[to.to_u64()], a, b) { return true }
+            if from >= first && from < last { continue }
+            if is_in_the_way(web.points[from], web.points[entry.to.to_u64()], a, b) { return true }
         }
         if level == 0 {
             for from in index * RUN..std.num.min(index * RUN + RUN, web.points.len()) {
                 let to = web.ends[from]
                 if to == NO_POINT || (from >= first && from < last) { continue }
                 let end = to.to_u64()
-                // Those that leave the run are in a list, or on their way out of the next one's start.
-                if end > index * RUN + RUN || end < index * RUN { continue }
+                // Those that leave the run are in a list.
+                if end > index * RUN + RUN { continue }
                 if !boxes_meet(box_of_segment(web.points[from], web.points[end]), bounds) { continue }
                 if is_in_the_way(web.points[from], web.points[end], a, b) { return true }
             }
@@ -262,21 +261,18 @@ pub fn simplify_together(points: [Point], lines: [u64], kinds: [u8], tolerance: 
         let size = lines[line + 1] - lines[line]
         if size == 0 { continue }
         let start = shortener.starts[line]
-        shortener.shorten(line, start, start + size - 1, kinds[line], tolerance)
+        let is_start_gone = shortener.shorten(line, start, start + size - 1, kinds[line], tolerance)
         for i in 0..size { stays[lines[line] + i] = 0 }
         let at = start
-        if shortener.web.ends[start] == NO_POINT && size > 1 {
-            // The first point is gone.
-            while shortener.web.ends[at] == NO_POINT { at += 1 }
+        if is_start_gone {
+            at = shortener.web.ends[start].to_u64()
         } else {
             stays[lines[line]] = 1
             stays[lines[line] + size - 1] = 1
         }
-        while at < start + size - 1 && shortener.web.ends[at] != NO_POINT {
+        while at < start + size - 1 {
             stays[lines[line] + at - start] = 1
-            let end = shortener.web.ends[at].to_u64()
-            if end <= at { break }
-            at = end
+            at = shortener.web.ends[at].to_u64()
         }
     }
 }
@@ -285,7 +281,7 @@ priv struct Shortener {
     web: Web
     /// Where each line starts in the web.
     starts: Vec<u64>
-    /// The first point that is left of each line.
+    /// The first point that is left of each line. A ring without its first point has its last one for this.
     marks_of: Vec<u64>
     leaf_of: Vec<u64>
     /// Boxes around that, and the second point.
@@ -322,7 +318,8 @@ priv fn Shortener.jumps(shortener: Shortener, line: u64, first: u64, last: u64) 
     false
 }
 
-priv fn Shortener.shorten(mut shortener: Shortener, line: u64, start: u64, last: u64, kind: u8, tolerance: f64) {
+/// Leave out what one line can do without, and say whether that includes the first point of a ring.
+priv fn Shortener.shorten(mut shortener: Shortener, line: u64, start: u64, last: u64, kind: u8, tolerance: f64) -> bool {
     let least = if kind == LINE_IS_OPEN { 2u64 } else { 4u64 }
     // Points so far, or none before there is a segment.
     let kept = 0u64
@@ -344,27 +341,29 @@ priv fn Shortener.shorten(mut shortener: Shortener, line: u64, start: u64, last:
         }
         if is_allowed {
             for i in from + 1..to { shortener.web.ends[i] = NO_POINT }
-            shortener.web.replace(from, to, from, to)
+            shortener.web.ends[from] = to.to_u32()
+            shortener.web.skip(from, to, from, to)
             kept = if kept == 0 { 2 } else { kept + 1 }
             continue
         }
         shortener.waiting.push((middle, to, depth + 1))
         shortener.waiting.push((from, middle, depth + 1))
     }
-    if kind == LINE_IS_RING && kept > least { shortener.shorten_start(line, start, last, tolerance) }
+    kind == LINE_IS_RING && kept > least && shortener.shorten_start(line, start, last, tolerance)
 }
 
-/// Leave out the first point of a ring if that is allowed as well.
-priv fn Shortener.shorten_start(mut shortener: Shortener, line: u64, start: u64, last: u64, tolerance: f64) {
+/// Leave out the first point of a ring if that is allowed as well. The segments to and from it stay in the way of the
+/// lines after this one, as in GEOS.
+priv fn Shortener.shorten_start(mut shortener: Shortener, line: u64, start: u64, last: u64, tolerance: f64) -> bool {
     let second = shortener.web.ends[start].to_u64()
     let before = last - 1
     while shortener.web.ends[before] == NO_POINT { before -= 1 }
     let p = shortener.web.points[start]
     let a = shortener.web.points[before]
     let b = shortener.web.points[second]
-    if segment_distance(p, a, b) > tolerance { return }
+    if segment_distance(p, a, b) > tolerance { return false }
     if orientation(a, b, p) != 0 {
-        if shortener.web.is_blocked(a, b, 0, 0, mut shortener.nodes) { return }
+        if shortener.web.is_blocked(a, b, 0, 0, mut shortener.nodes) { return false }
         if shortener.starts.len() > 1 {
             let corner = [a, p, b]
             let tree = BoxTree.view_of(shortener.mark_boxes, shortener.mark_items)
@@ -376,14 +375,13 @@ priv fn Shortener.shorten_start(mut shortener: Shortener, line: u64, start: u64,
                 if other == line { continue }
                 let mark = shortener.mark(line, other)
                 let is_across = ray_crosses(mark, a, p) != ray_crosses(mark, p, b)
-                if is_across != ray_crosses(mark, a, b) { return }
+                if is_across != ray_crosses(mark, a, b) { return false }
             }
         }
     }
-    shortener.web.ends[start] = NO_POINT
-    shortener.web.replace(before, second, start, last)
+    shortener.web.skip(before, second, start, last)
     shortener.marks_of[line] = before
     let count = shortener.starts.len()
-    if count < 2 { return }
-    box_tree_grow(count, shortener.leaf_of[line], box_of_segment(a, a), mut shortener.mark_boxes)
+    if count > 1 { box_tree_grow(count, shortener.leaf_of[line], box_of_segment(a, a), mut shortener.mark_boxes) }
+    true
 }
