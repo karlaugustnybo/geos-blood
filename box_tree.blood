@@ -1,0 +1,382 @@
+// A static tree of bounding boxes, packed into flat arrays that the caller may own. Boxes are sorted
+// along a Hilbert curve and grouped eight at a time, level by level, up to one root.
+namespace geometry
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Box {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// The box of no points: it meets nothing, and extending it by a point gives that point's box.
+pub const BOX_EMPTY: Box = Box {
+    min_x: std.f64.INFINITY, min_y: std.f64.INFINITY, max_x: std.f64.NEG_INFINITY, max_y: std.f64.NEG_INFINITY
+}
+
+/// The box of the whole plane.
+pub const BOX_ALL: Box = Box {
+    min_x: std.f64.NEG_INFINITY, min_y: std.f64.NEG_INFINITY, max_x: std.f64.INFINITY, max_y: std.f64.INFINITY
+}
+
+/// The lesser of two numbers. std.f64.min also orders NaN and -0, which costs more than all the rest here.
+@inline(always)
+pub fn lesser(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline(always)
+pub fn greater(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline
+pub fn box_of_segment(a: Point, b: Point) -> Box {
+    Box {
+        min_x: lesser(a.x, b.x), min_y: lesser(a.y, b.y)
+        max_x: greater(a.x, b.x), max_y: greater(a.y, b.y)
+    }
+}
+
+@inline
+pub fn box_union(a: Box, b: Box) -> Box {
+    Box {
+        min_x: lesser(a.min_x, b.min_x), min_y: lesser(a.min_y, b.min_y)
+        max_x: greater(a.max_x, b.max_x), max_y: greater(a.max_y, b.max_y)
+    }
+}
+
+/// Whether two closed boxes share a point.
+@inline
+pub fn boxes_meet(a: Box, b: Box) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+/// The box of points[start..=end].
+pub fn box_of_points(points: [Point], start: u64, end: u64) -> Box {
+    let part = points[start..end + 1]
+    let bounds = box_of_segment(part[0], part[part.len() - 1])
+    if part.len() < 4 {
+        for p in part { bounds = box_union(bounds, box_of_segment(p, p)) }
+        return bounds
+    }
+    let low = std.simd.f64x4.from_array([bounds.min_x, bounds.min_y, bounds.min_x, bounds.min_y])
+    let high = std.simd.f64x4.from_array([bounds.max_x, bounds.max_y, bounds.max_x, bounds.max_y])
+    let (other_low, other_high) = (low, high)
+    let i: u64 = 0
+    // Four points at a time in separate lanes, so that no comparison waits for the one before.
+    while i < part.len() {
+        // The last four may take in some of those before, which changes nothing.
+        let first = if i + 4 <= part.len() { i } else { part.len() - 4 }
+        let four = part[first..first + 4]
+        let two = std.simd.f64x4.from_array([four[0].x, four[0].y, four[1].x, four[1].y])
+        let other_two = std.simd.f64x4.from_array([four[2].x, four[2].y, four[3].x, four[3].y])
+        low = std.simd.f64x4.min(two, low)
+        high = std.simd.f64x4.max(two, high)
+        other_low = std.simd.f64x4.min(other_two, other_low)
+        other_high = std.simd.f64x4.max(other_two, other_high)
+        i += 4
+    }
+    let l = std.simd.f64x4.min(low, other_low).to_array()
+    let h = std.simd.f64x4.max(high, other_high).to_array()
+    Box {
+        min_x: lesser(l[0], l[2]), min_y: lesser(l[1], l[3]), max_x: greater(h[0], h[2]), max_y: greater(h[1], h[3])
+    }
+}
+
+const FANOUT: u64 = 8
+/// Enough for 8^11 boxes; ITEMS_MAX is lower.
+const LEVELS_MAX: u64 = 12
+/// Box numbers share a u64 with their sort key.
+pub const ITEMS_MAX: u64 = 4_294_967_295
+
+/// Views of a built tree. Level 0 holds the sorted boxes, and the last level is the root alone.
+@derive(Copy)
+pub struct BoxTree {
+    pub boxes: [Box]
+    /// What the caller stored for each box of level 0.
+    pub items: [u64]
+    level_starts: [u64; 13]
+    level_count: u64
+}
+
+/// How many boxes a tree over `count` items stores, its inner levels included.
+pub fn box_tree_size(count: u64) -> u64 {
+    let (starts, levels) = levels_of(count)
+    starts[levels]
+}
+
+/// Where each level starts, and the number of levels. `starts[levels]` is the total.
+priv fn levels_of(count: u64) -> ([u64; 13], u64) {
+    assert count <= ITEMS_MAX
+    let starts: [u64; 13] = [0; 13]
+    if count == 0 { return (starts, 0) }
+    let level: u64 = 0
+    let width = count
+    while width > 1 {
+        starts[level + 1] = starts[level] + width
+        width = (width + FANOUT - 1) / FANOUT
+        level += 1
+    }
+    starts[level + 1] = starts[level] + 1;
+    (starts, level + 1)
+}
+
+/// View arrays that `box_tree_build` filled.
+pub fn BoxTree.view_of(boxes: [Box], items: [u64]) -> BoxTree {
+    let (starts, levels) = levels_of(items.len())
+    assert boxes.len() == starts[levels]
+    BoxTree { boxes: boxes, items: items, level_starts: starts, level_count: levels }
+}
+
+/// Build the tree over `leaves`, writing to `boxes` (`box_tree_size` long) and `items`. `values[i]` is
+/// what a query answers for `leaves[i]`. O(n log n).
+pub fn box_tree_build(leaves: [Box], values: [u64], mut boxes: [Box], mut items: [u64]) {
+    assert values.len() == leaves.len()
+    assert items.len() == leaves.len()
+    let order = hilbert_order(leaves)
+    for i in 0..leaves.len() {
+        boxes[i] = leaves[order[i]]
+        items[i] = values[order[i]]
+    }
+    box_tree_fill(leaves.len(), mut boxes)
+}
+
+/// Positions of the boxes in the order of their middles along a Hilbert curve.
+pub fn hilbert_order(leaves: [Box]) -> Vec<u64> {
+    let whole = BOX_EMPTY
+    for leaf in leaves { whole = box_union(whole, leaf) }
+    let keys: Vec<u64> = Vec.with_capacity<u64>(leaves.len())
+    for i in 0..leaves.len() {
+        let x = grid_of(leaves[i].min_x, leaves[i].max_x, whole.min_x, whole.max_x)
+        let y = grid_of(leaves[i].min_y, leaves[i].max_y, whole.min_y, whole.max_y)
+        keys.push((hilbert(x, y) << 32) | i)
+    }
+    std.slice.sort_u64(mut keys)
+    for key in mut keys { key = key & 0xffff_ffff }
+    keys
+}
+
+/// Compute the inner levels from the `count` leaves that `boxes` starts with. O(n).
+pub fn box_tree_fill(count: u64, mut boxes: [Box]) {
+    let (starts, levels) = levels_of(count)
+    assert boxes.len() == starts[levels]
+    for level in 1..levels {
+        let below = starts[level - 1]
+        for node in starts[level]..starts[level + 1] {
+            let first = below + (node - starts[level]) * FANOUT
+            let end = std.num.min(first + FANOUT, starts[level])
+            boxes[node] = box_of_boxes(boxes[first..end])
+        }
+    }
+}
+
+@inline
+priv fn box_of_boxes(parts: [Box]) -> Box {
+    let low = std.simd.f64x4.splat(std.f64.INFINITY)
+    let high = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
+    for part in parts {
+        let four = std.simd.f64x4.from_array([part.min_x, part.min_y, part.max_x, part.max_y])
+        low = std.simd.f64x4.min(four, low)
+        high = std.simd.f64x4.max(four, high)
+    }
+    let l = low.to_array()
+    let h = high.to_array()
+    Box { min_x: l[0], min_y: l[1], max_x: h[2], max_y: h[3] }
+}
+
+/// The middle of low..high on a 16-bit grid over min..max. Halved first, so that nothing overflows.
+priv fn grid_of(low: f64, high: f64, min: f64, max: f64) -> u64 {
+    let extent = max * 0.5 - min * 0.5
+    if !(extent > 0.0) { return 0 }
+    let middle = low * 0.5 + high * 0.5
+    let share = (middle * 0.5 - min * 0.5) / extent
+    std.num.min((share * 65535.0).to_u64(), 65535)
+}
+
+/// The place of a cell of the 2^16 by 2^16 grid along the Hilbert curve.
+@inline
+priv fn hilbert(column: u64, row: u64) -> u64 {
+    let place: u64 = 0
+    let state: u64 = 0
+    for step in 0..4 {
+        let shift = 12 - 4 * step
+        let found = HILBERT_STEPS[(state << 8) | (((column >> shift) & 15) << 4) | ((row >> shift) & 15)].to_u64()
+        place = (place << 8) | (found >> 2)
+        state = found & 3
+    }
+    place
+}
+
+/// Four levels of the curve at a time. The index is the state on the way in, four bits of the column and four
+/// of the row; the value is eight bits of the place and then the state on the way out.
+const HILBERT_STEPS: [u16; 1024] = hilbert_steps()
+
+/// Bit 0 of a state is whether column and row are swapped, bit 1 whether both run backwards.
+priv fn hilbert_steps() -> [u16; 1024] {
+    let steps: [u16; 1024] = [0; 1024]
+    for index in 0u64..1024 {
+        let state = index >> 8
+        let place: u64 = 0
+        for level in 0..4 {
+            let bit = 3 - level
+            let flip = state >> 1
+            let column = ((index >> (4 + bit)) & 1) ^ flip
+            let row = ((index >> bit) & 1) ^ flip
+            let right = if state & 1 == 1 { row } else { column }
+            let upper = if state & 1 == 1 { column } else { row }
+            place = (place << 2) | (if upper == 1 { 1 + right } else { 3 * right })
+            if upper == 0 { state = state ^ (1 | (right << 1)) }
+        }
+        steps[index] = ((place << 2) | state).to_u16()
+    }
+    steps
+}
+
+/// So many queries go down the tree together in `BoxTree.pairs_that_meet`, at most.
+pub const QUERY_BLOCK: u64 = 32
+/// With more pairs than this on one level, a block should be split, for the sake of memory.
+const BLOCK_PAIRS_MAX: u64 = 1_048_576
+
+/// List the pairs of a query and a leaf whose boxes meet, by query and then by leaf, as the first entries of
+/// `pairs`, and answer how many there are. A pair is (query << 32) | leaf. `.None` if there are too many for
+/// several queries at once; a single one is always answered. Both lists are room to work in, to be kept for the
+/// next call.
+///
+/// All queries go down one level at a time. So the nodes can be tested without waiting for each other, and
+/// whether to add a child or not takes no branch, which would often be mispredicted.
+pub fn BoxTree.pairs_that_meet(tree: BoxTree, queries: [Box], mut pairs: Vec<u64>, mut children: Vec<u64>) -> Option<u64> {
+    assert queries.len() <= QUERY_BLOCK
+    if tree.level_count == 0 { return .Some(0) };
+    // The boxes of the first level that is wide enough to be worth testing are all tested.
+    let level = tree.level_count - 1
+    while level > 0 && tree.level_starts[level + 1] - tree.level_starts[level] < FANOUT { level = level - 1 }
+    let count: u64 = 0
+    let width = tree.level_starts[level + 1] - tree.level_starts[level]
+    for query in 0..queries.len() {
+        for node in 0..(width + FANOUT - 1) / FANOUT {
+            if count == pairs.len() { pairs.push(0) }
+            pairs[count] = (query << 32) | node
+            count += 1
+        }
+    }
+    while true {
+        if count > BLOCK_PAIRS_MAX && queries.len() > 1 { return .None }
+        while children.len() < count * FANOUT { children.push(0) }
+        count = list_children(tree.boxes[tree.level_starts[level]..tree.level_starts[level + 1]], queries, pairs[0..count], mut children)
+        std.mem.swap(mut pairs, mut children)
+        if level == 0 { break }
+        level = level - 1
+    };
+    .Some(count)
+}
+
+/// For each pair of a query and a node, list the pairs of the query and those children of the node that it
+/// meets, and answer how many. `boxes` is the level of the children. `children` has room for all of them, met
+/// or not.
+priv fn list_children(boxes: [Box], queries: [Box], pairs: [u64], mut children: [u64]) -> u64 {
+    let count: u64 = 0
+    for pair in pairs {
+        let query = queries[pair >> 32]
+        let first = (pair & 0xffff_ffff) * FANOUT
+        let first_pair = (pair >> 32 << 32) | first
+        if first + FANOUT > boxes.len() {
+            // Only the last node of a level can have fewer children.
+            for child in first..boxes.len() {
+                if boxes_meet(boxes[child], query) {
+                    children[count] = first_pair + (child - first)
+                    count += 1
+                }
+            }
+            continue
+        }
+        let eight = boxes[first..first + FANOUT]
+        let bits = four_that_meet(eight[0..4], query) | (four_that_meet(eight[4..8], query) << 4)
+        for child in 0..FANOUT {
+            // Written in any case, and kept if it is counted.
+            children[count] = first_pair + child
+            count += (bits >> child) & 1
+        }
+    }
+    count
+}
+
+/// A walk over the leaves whose boxes meet a query box, in order.
+@derive(Copy)
+pub struct BoxCursor {
+    pub query: Box
+    level: u64
+    /// The node whose children, on `level`, are being visited.
+    parent: u64
+    /// For each level, one bit for each child still to visit.
+    pending: [u64; 12]
+}
+
+@inline
+pub fn BoxTree.cursor(tree: BoxTree, query: Box) -> BoxCursor {
+    let cursor = BoxCursor { query: query, level: 0, parent: 0, pending: [0; 12] }
+    if tree.level_count > 0 {
+        cursor.level = tree.level_count - 1
+        cursor.pending[cursor.level] = tree.children_that_meet(query, cursor.level, 0)
+    }
+    cursor
+}
+
+/// The next leaf that meets the query, or `items.len()` when there are no more.
+@inline
+pub fn BoxTree.next(tree: BoxTree, mut cursor: BoxCursor) -> u64 {
+    let level = cursor.level
+    let parent = cursor.parent
+    while true {
+        let pending = cursor.pending[level]
+        if pending == 0 {
+            if level + 1 >= tree.level_count { break }
+            level += 1
+            parent /= FANOUT
+            continue
+        }
+        cursor.pending[level] = pending & (pending - 1)
+        let child = parent * FANOUT + pending.trailing_zeros()
+        if level == 0 {
+            cursor.level = 0
+            cursor.parent = parent
+            return child
+        }
+        level -= 1
+        parent = child
+        cursor.pending[level] = tree.children_that_meet(cursor.query, level, parent)
+    }
+    cursor.level = level
+    cursor.parent = parent
+    tree.items.len()
+}
+
+/// One bit for each of four boxes that meets the query.
+@inline(always)
+priv fn four_that_meet(four: [Box], query: Box) -> u64 {
+    let min_x = std.simd.f64x4.from_array([four[0].min_x, four[1].min_x, four[2].min_x, four[3].min_x])
+    let min_y = std.simd.f64x4.from_array([four[0].min_y, four[1].min_y, four[2].min_y, four[3].min_y])
+    let max_x = std.simd.f64x4.from_array([four[0].max_x, four[1].max_x, four[2].max_x, four[3].max_x])
+    let max_y = std.simd.f64x4.from_array([four[0].max_y, four[1].max_y, four[2].max_y, four[3].max_y])
+    let x_meets = (min_x <= std.simd.f64x4.splat(query.max_x)) & (max_x >= std.simd.f64x4.splat(query.min_x))
+    let y_meets = (min_y <= std.simd.f64x4.splat(query.max_y)) & (max_y >= std.simd.f64x4.splat(query.min_y));
+    (x_meets & y_meets).bitmask().to_u64()
+}
+
+/// One bit for each child, on `level`, of node `parent` whose box meets the query.
+@inline(always)
+pub fn BoxTree.children_that_meet(tree: BoxTree, query: Box, level: u64, parent: u64) -> u64 {
+    let start = tree.level_starts[level] + parent * FANOUT
+    let end = std.num.min(start + FANOUT, tree.level_starts[level + 1])
+    if end - start == FANOUT {
+        let children = tree.boxes[start..start + FANOUT]
+        return four_that_meet(children[0..4], query) | (four_that_meet(children[4..8], query) << 4)
+    }
+    let found: u64 = 0
+    let bit: u64 = 1
+    for child in tree.boxes[start..end] {
+        // Without branches, since these comparisons are hard to predict.
+        let x_meets = (if child.min_x <= query.max_x { bit } else { 0 }) & (if query.min_x <= child.max_x { bit } else { 0 })
+        let y_meets = (if child.min_y <= query.max_y { bit } else { 0 }) & (if query.min_y <= child.max_y { bit } else { 0 })
+        found = found | (x_meets & y_meets)
+        bit = bit << 1
+    }
+    found
+}

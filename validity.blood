@@ -1,0 +1,465 @@
+// Whether a geometry follows the OGC rules for polygons and multipolygons, as GEOS reads them:
+// repeated points are fine, rings may touch each other at points, and a ring may not touch itself.
+namespace geometry
+
+@derive(Copy, Eq, Show)
+pub enum Validity {
+    Valid
+    NotFinite
+    RingNotClosed
+    /// Fewer than three different points in a row.
+    RingTooShort
+    /// Two edges cross or share a stretch, or two rings cross where they meet.
+    SelfIntersection
+    RingSelfTouch
+    HoleOutsideShell
+    HolesNested
+    ShellsNested
+    /// Rings of one polygon touch each other in a circle and cut its interior in two.
+    InteriorDisconnected
+}
+
+/// The first rule found broken. Exact, and the full set of rules. The offsets must be a valid layout. `room`
+/// is only room to work in.
+pub fn validity(points: [Point], rings: [u64], polygons: [u64], mut room: IndexRoom) -> Validity {
+    if polygons.len() < 2 { return .Valid }
+    let ring_first = polygons[0]
+    let ring_end = polygons[polygons.len() - 1]
+    for ring in ring_first..ring_end {
+        let fault = ring_fault(points[rings[ring]..rings[ring + 1]])
+        if fault != .Valid { return fault }
+    }
+    if ring_end == ring_first + 1 && ring_is_convex(points[rings[ring_first]..rings[ring_end]]) { return .Valid }
+    // Nothing here asks for the bounds.
+    if edge_count(rings, polygons) < INDEXED_EDGES_MIN {
+        return arrangement_fault(Area.new(points, rings, polygons, BOX_ALL, room.boxes[0..0], room.items[0..0]))
+    }
+    room.index(points, rings, polygons)
+    arrangement_fault(Area.new(points, rings, polygons, BOX_ALL, room.boxes, room.items))
+}
+
+priv fn ring_fault(ring: [Point]) -> Validity {
+    if !are_finite(ring) { return .NotFinite }
+    if ring[0] != ring[ring.len() - 1] { return .RingNotClosed }
+    let steps: u64 = 0
+    for i in 1..ring.len() {
+        if ring[i] != ring[i - 1] { steps += 1 }
+        if steps == 3 { return .Valid }
+    }
+    .RingTooShort
+}
+
+priv fn are_finite(points: [Point]) -> bool {
+    let sums = std.simd.f64x4.splat(0.0)
+    let others = sums
+    let i: u64 = 0
+    // Zero for a finite coordinate, and NaN from the first other one on.
+    while i + 4 <= points.len() {
+        let four = points[i..i + 4]
+        let a = std.simd.f64x4.from_array([four[0].x, four[0].y, four[1].x, four[1].y])
+        let b = std.simd.f64x4.from_array([four[2].x, four[2].y, four[3].x, four[3].y])
+        sums = sums + (a - a)
+        others = others + (b - b)
+        i += 4
+    }
+    let rest: f64 = 0.0
+    for p in points[i..points.len()] { rest += (p.x - p.x) + (p.y - p.y) }
+    for sum in (sums + others).to_array() { rest += sum }
+    rest == 0.0
+}
+
+/// Whether a short ring is seen at once to be convex, and so valid: it turns the same way at every point, and
+/// goes round only once. A longer one is cheaper to look at in the usual way if it is not convex.
+priv fn ring_is_convex(ring: [Point]) -> bool {
+    if ring.len() > CONVEX_POINTS_MAX { return false }
+    let before = ring[ring.len() - 2]
+    let turn: i32 = 0
+    let lowest: u64 = 0
+    for i in 1..ring.len() {
+        let here = ring[i - 1]
+        let here_turn = orientation(before, here, ring[i])
+        if here_turn == 0 || here_turn == -turn { return false }
+        turn = here_turn
+        // Each time round has one point that comes before both of its neighbours.
+        if is_lower_left(here, before) && is_lower_left(here, ring[i]) { lowest += 1 }
+        before = here
+    }
+    lowest == 1
+}
+
+const CONVEX_POINTS_MAX: u64 = 33
+
+/// Which polygon each ring is in, rings counted from the first of the area. Empty if there is one ring.
+priv struct RingFacts {
+    first: u64
+    polygon: Vec<u64>
+}
+
+priv fn arrangement_fault(area: Area) -> Validity {
+    let facts = RingFacts { first: area.polygons[0], polygon: [] }
+    let (ring_first, ring_end) = area.ring_range()
+    if ring_end - ring_first > 1 {
+        for polygon in 1..area.polygons.len() {
+            for _ in area.polygons[polygon - 1]..area.polygons[polygon] { facts.polygon.push(polygon) }
+        }
+    }
+    let touches: Vec<RingTouch> = []
+    let fault = edges_fault(area, facts, mut touches)
+    if fault != .Valid || facts.polygon.len() == 0 { return fault }
+    let nesting = nesting_fault(area, facts)
+    if nesting != .Valid { return nesting }
+    if has_circle(mut touches, facts.polygon.len()) { .InteriorDisconnected } else { .Valid }
+}
+
+/// Ring number `ring`, counted from the first, meets another ring of its polygon at `point`.
+@derive(Copy)
+priv struct RingTouch {
+    polygon: u64
+    point: Point
+    ring: u64
+}
+
+/// Compare every pair of edges whose boxes meet, and collect where rings of one polygon touch.
+priv fn edges_fault(area: Area, facts: RingFacts, mut touches: Vec<RingTouch>) -> Validity {
+    if area.tree.items.len() > 0 { return indexed_edges_fault(area, facts, mut touches) }
+    let cursor = area.cursor(BOX_ALL)
+    while area.next(mut cursor) is .Some(run) {
+        let own_fault = run_fault(area, facts, run, mut touches)
+        if own_fault != .Valid { return own_fault }
+        // Only later runs, so that each pair comes up once.
+        let later = cursor
+        while area.next(mut later) is .Some(other) {
+            let fault = runs_fault(area, facts, run, other, mut touches)
+            if fault != .Valid { return fault }
+        }
+    }
+    .Valid
+}
+
+/// Two nodes of one level of an index whose boxes meet, the second not before the first.
+@derive(Copy)
+priv struct NodePair {
+    level: u64
+    first: u64
+    second: u64
+}
+
+/// `edges_fault` with an index: compare its tree with itself, from the root down.
+priv fn indexed_edges_fault(area: Area, facts: RingFacts, mut touches: Vec<RingTouch>) -> Validity {
+    let tree = area.tree
+    assert tree.level_count > 1
+    // Depth first, so never more than 64 pairs for each level.
+    let waiting: Vec<NodePair> = [NodePair { level: tree.level_count - 1, first: 0, second: 0 }]
+    while waiting.len() > 0 {
+        let pair = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let below = pair.level - 1
+        let children = tree.level_starts[pair.level] - tree.level_starts[below]
+        let child_first = pair.first * FANOUT
+        for child in child_first..std.num.min(child_first + FANOUT, children) {
+            let found = tree.children_that_meet(tree.boxes[tree.level_starts[below] + child], below, pair.second)
+            // Of one node with itself, each pair of children comes up once.
+            if pair.first == pair.second { found = found & (0xffu64 << (child - child_first)) }
+            if below > 0 {
+                while found != 0 {
+                    waiting.push(NodePair { level: below, first: child, second: pair.second * FANOUT + found.trailing_zeros() })
+                    found = found & (found - 1)
+                }
+                continue
+            }
+            let run = area.run(child)
+            while found != 0 {
+                let other = pair.second * FANOUT + found.trailing_zeros()
+                found = found & (found - 1)
+                let fault = if other == child {
+                    run_fault(area, facts, run, mut touches)
+                } else {
+                    runs_fault(area, facts, run, area.run(other), mut touches)
+                }
+                if fault != .Valid { return fault }
+            }
+        }
+    }
+    .Valid
+}
+
+/// Compare the edges of two runs.
+priv fn runs_fault(area: Area, facts: RingFacts, run: Run, other: Run, mut touches: Vec<RingTouch>) -> Validity {
+    let near = box_common(run.bounds, other.bounds)
+    let edges = area.edges_near(run, near)
+    let other_edges = if edges == 0 { 0u64 } else { area.edges_near(other, near) }
+    if other_edges == 0 { return .Valid }
+    while edges != 0 {
+        let i = run.start + edges.trailing_zeros()
+        edges = edges & (edges - 1)
+        let fault = edge_fault(area, facts, run, i, other, other_edges, mut touches)
+        if fault != .Valid { return fault }
+    }
+    .Valid
+}
+
+/// Compare the edges of a run with each other. Those of a stretch that goes strictly left, right, up or down
+/// all the way meet only where one follows another, so they are left out.
+priv fn run_fault(area: Area, facts: RingFacts, run: Run, mut touches: Vec<RingTouch>) -> Validity {
+    let part = area.points[run.start..run.end + 1]
+    // For each direction, one bit for each edge that does not go there.
+    let not_right: u64 = 0
+    let not_left: u64 = 0
+    let not_up: u64 = 0
+    let not_down: u64 = 0
+    let bit: u64 = 1
+    for i in 1..part.len() {
+        let a = part[i - 1]
+        let b = part[i]
+        not_right = not_right | (if b.x > a.x { 0u64 } else { bit })
+        not_left = not_left | (if b.x < a.x { 0u64 } else { bit })
+        not_up = not_up | (if b.y > a.y { 0u64 } else { bit })
+        not_down = not_down | (if b.y < a.y { 0u64 } else { bit })
+        bit = bit << 1
+    }
+    let count = part.len() - 1
+    if not_right == 0 || not_left == 0 || not_up == 0 || not_down == 0 { return .Valid }
+    for i in 0..count - 1 {
+        // The edges from i on that go on in a direction of edge i end before the first bit set in all four.
+        let x_stretch = std.num.max((not_right >> i).trailing_zeros(), (not_left >> i).trailing_zeros())
+        let y_stretch = std.num.max((not_up >> i).trailing_zeros(), (not_down >> i).trailing_zeros())
+        let first = i + std.num.max(std.num.max(x_stretch, y_stretch), 1)
+        if first >= count { continue }
+        let rest = (~0u64 >> (64 - count)) & (~0u64 << first)
+        let fault = edge_fault(area, facts, run, run.start + i, run, rest, mut touches)
+        if fault != .Valid { return fault }
+    }
+    .Valid
+}
+
+/// Compare edge `i` of `run` with those edges of `other` that have a bit in `other_edges`.
+@inline
+priv fn edge_fault(
+    area: Area, facts: RingFacts, run: Run, i: u64, other: Run, other_edges: u64, mut touches: Vec<RingTouch>
+) -> Validity {
+    let a = area.points[i]
+    let b = area.points[i + 1]
+    if a == b { return .Valid }
+    let bounds = box_of_segment(a, b)
+    let rest = other_edges
+    while rest != 0 {
+        let j = other.start + rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        let c = area.points[j]
+        let d = area.points[j + 1]
+        // Most edges that meet follow each other, and only share a point if they turn there.
+        if j == i + 1 && other.ring == run.ring && orientation(a, b, d) != 0 { continue }
+        if c == d || !boxes_meet(bounds, box_of_segment(c, d)) { continue }
+        let fault = pair_fault(area, facts, run.ring, i, other.ring, j, mut touches)
+        if fault != .Valid { return fault }
+    }
+    .Valid
+}
+
+/// What is wrong with how edge `i` meets edge `j`, which comes later if they are of one ring.
+priv fn pair_fault(
+    area: Area, facts: RingFacts, ring: u64, i: u64, other_ring: u64, j: u64, mut touches: Vec<RingTouch>
+) -> Validity {
+    let a = area.points[i]
+    let b = area.points[i + 1]
+    let c = area.points[j]
+    let d = area.points[j + 1]
+    let contact = segment_contact(a, b, c, d)
+    if contact == .Apart { return .Valid }
+    if contact == .Cross || shares_stretch(a, b, c, d) { return .SelfIntersection }
+    let p = if on_segment(a, c, d) { a } else if on_segment(b, c, d) { b } else if on_segment(c, a, b) { c } else { d }
+    if other_ring == ring { return if are_neighbours(area, ring, i, j, p) { .Valid } else { .RingSelfTouch } }
+    if rings_cross_at(area, p, ring, i, other_ring, j) { return .SelfIntersection }
+    let polygon = facts.polygon[ring - facts.first]
+    if polygon == facts.polygon[other_ring - facts.first] {
+        touches.push(RingTouch { polygon: polygon, point: p, ring: ring - facts.first })
+        touches.push(RingTouch { polygon: polygon, point: p, ring: other_ring - facts.first })
+    }
+    .Valid
+}
+
+/// Whether touching segments, neither a single point, have more than one point in common.
+priv fn shares_stretch(a: Point, b: Point, c: Point, d: Point) -> bool {
+    if orientation(a, b, c) != 0 || orientation(a, b, d) != 0 { return false }
+    let shared = [a, b, c, d]
+    let on_other = [on_segment(a, c, d), on_segment(b, c, d), on_segment(c, a, b), on_segment(d, a, b)]
+    for i in 0..4 {
+        for j in i + 1..4 {
+            if on_other[i] && on_other[j] && shared[i] != shared[j] { return true }
+        }
+    }
+    false
+}
+
+/// Whether edges i < j of one ring follow each other at `p`, with nothing but repeats of p between them.
+priv fn are_neighbours(area: Area, ring: u64, i: u64, j: u64, p: Point) -> bool {
+    if area.points[i + 1] == p && area.points[j] == p {
+        let at = i + 1
+        while at < j && area.points[at] == p { at += 1 }
+        if at == j { return true }
+    }
+    if area.points[i] != p || area.points[j + 1] != p { return false }
+    let end = area.rings[ring + 1] - 1
+    for at in j + 1..end { if area.points[at] != p { return false } }
+    for at in area.rings[ring]..i { if area.points[at] != p { return false } }
+    true
+}
+
+/// The points before and after `p` on the ring that edge `i` belongs to; p is on that edge.
+priv fn around(area: Area, ring: u64, i: u64, p: Point) -> (Point, Point) {
+    let points = area.points
+    let start = area.rings[ring]
+    let end = area.rings[ring + 1] - 1
+    if points[i] == p { return (points[ring_previous(points, start, end, i)], points[i + 1]) }
+    if points[i + 1] == p { return (points[i], points[ring_next(points, start, end, i + 1)]) };
+    (points[i], points[i + 1])
+}
+
+/// Whether two rings that meet at `p` go through each other there. Edges that overlap are found elsewhere.
+priv fn rings_cross_at(area: Area, p: Point, first: u64, i: u64, second: u64, j: u64) -> bool {
+    let (before, after) = around(area, first, i, p)
+    let (other_before, other_after) = around(area, second, j, p)
+    turns_before(p, before, other_before, after) != turns_before(p, before, other_after, after)
+}
+
+/// Check that holes are in their own shell and nothing else of it, and that no shell is in another polygon.
+priv fn nesting_fault(area: Area, facts: RingFacts) -> Validity {
+    let ring_count = facts.polygon.len()
+    let ring_boxes = [box_of_points(area.points, area.rings[facts.first + i], area.rings[facts.first + i + 1] - 1) for i in 0..ring_count]
+    let numbers = [i for i in 0..ring_count]
+    let boxes = Vec.filled<Box>(box_tree_size(ring_count), BOX_EMPTY)
+    let items = Vec.filled<u64>(ring_count, 0)
+    box_tree_build(ring_boxes, numbers, mut boxes, mut items)
+    let ring_tree = BoxTree.view_of(boxes, items)
+    let around_ring: Vec<u64> = []
+    for ring in 0..ring_count {
+        rings_around(area, facts, ring, ring_boxes, ring_tree, mut around_ring)
+        let polygon = facts.polygon[ring]
+        let shell = area.polygons[polygon - 1] - facts.first
+        let in_own_shell = false
+        let at: u64 = 0
+        while at < around_ring.len() {
+            // The rings of one polygon stand together, its shell first.
+            let other = facts.polygon[around_ring[at]]
+            let other_shell = area.polygons[other - 1] - facts.first
+            let in_shell = around_ring[at] == other_shell
+            let group_start = at
+            while at < around_ring.len() && facts.polygon[around_ring[at]] == other { at += 1 }
+            let holes = at - group_start - (if in_shell { 1u64 } else { 0u64 })
+            if other == polygon {
+                if ring == shell { return .HoleOutsideShell }
+                if holes > 0 { return .HolesNested }
+                in_own_shell = in_shell
+            } else if ring == shell && in_shell && holes == 0 {
+                return .ShellsNested
+            }
+        }
+        if ring != shell && !in_own_shell { return .HoleOutsideShell }
+    }
+    .Valid
+}
+
+/// List the other rings that ring number `ring` is inside of, in order. No two rings cross.
+/// Only rings whose box has the point can be around it, so the ray stops where the last of those ends.
+priv fn rings_around(area: Area, facts: RingFacts, ring: u64, ring_boxes: [Box], ring_tree: BoxTree, mut found: Vec<u64>) {
+    found.clear()
+    let start = area.rings[facts.first + ring]
+    let end = area.rings[facts.first + ring + 1] - 1
+    let p = area.points[start]
+    let ahead = area.points[ring_next(area.points, start, end, start)]
+    let at_p = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    let ray = at_p
+    let has_candidate = false
+    let candidates = ring_tree.cursor(at_p)
+    while true {
+        let leaf = ring_tree.next(mut candidates)
+        if leaf == ring_boxes.len() { break }
+        let candidate = ring_tree.items[leaf]
+        if candidate == ring { continue }
+        has_candidate = true
+        ray.max_x = greater(ray.max_x, ring_boxes[candidate].max_x)
+    }
+    if !has_candidate { return }
+    // One entry for each edge the ray crosses, and for a ring through p itself, two more if p is outside it.
+    let crossed: Vec<u64> = []
+    let through: Vec<u64> = []
+    let cursor = area.cursor(ray)
+    while area.next(mut cursor) is .Some(run) {
+        let other = run.ring - facts.first
+        if other == ring || !boxes_meet(ring_boxes[other], at_p) { continue }
+        for i in run.start..run.end {
+            let a = area.points[i]
+            let b = area.points[i + 1]
+            if a == b { continue }
+            if on_segment(p, a, b) {
+                let (before, after) = around(area, run.ring, i, p)
+                let is_ccw = area.interior_is_left(run) == run.is_shell
+                let is_in = if is_ccw { turns_before(p, after, ahead, before) } else { turns_before(p, before, ahead, after) }
+                through.push(2 * other + (if is_in { 1u64 } else { 0u64 }))
+            } else if (a.y > p.y) != (b.y > p.y) && ray_crossing(a, b, p) == .Inside {
+                crossed.push(other)
+            }
+        }
+    }
+    crossed.sort()
+    through.sort()
+    let at: u64 = 0
+    while at < crossed.len() {
+        let other = crossed[at]
+        let odd = false
+        while at < crossed.len() && crossed[at] == other {
+            odd = !odd
+            at += 1
+        }
+        if odd && !is_through(through, other) { found.push(other) }
+    }
+    for i in 0..through.len() {
+        if through[i] % 2 == 1 && (i == 0 || through[i - 1] != through[i]) { found.push(through[i] / 2) }
+    }
+    found.sort()
+}
+
+/// Whether the sorted list has an entry for ring `other`.
+priv fn is_through(through: [u64], other: u64) -> bool {
+    let low: u64 = 0
+    let high = through.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if through[middle] / 2 < other { low = middle + 1 } else { high = middle }
+    }
+    low < through.len() && through[low] / 2 == other
+}
+
+/// Whether rings of one polygon and the points where they touch form a circle. A point where many rings
+/// meet is no circle by itself.
+priv fn has_circle(mut touches: Vec<RingTouch>, ring_count: u64) -> bool {
+    touches.sort_by({ (a: RingTouch, b: RingTouch) -> Ordering => compare_touches(a, b) })
+    let parents = [i for i in 0..ring_count]
+    for i in 0..touches.len() {
+        let touch = touches[i]
+        let is_new_point = i == 0 || touches[i - 1].polygon != touch.polygon || touches[i - 1].point != touch.point
+        if is_new_point { parents.push(parents.len()) } else if touches[i - 1].ring == touch.ring { continue }
+        let point_root = root_of(mut parents, parents.len() - 1)
+        let ring_root = root_of(mut parents, touch.ring)
+        if point_root == ring_root { return true }
+        parents[ring_root] = point_root
+    }
+    false
+}
+
+priv fn compare_touches(a: RingTouch, b: RingTouch) -> Ordering {
+    if a.polygon != b.polygon { return a.polygon.cmp(b.polygon) }
+    if a.point.x != b.point.x { return if a.point.x < b.point.x { .Less } else { .Greater } }
+    if a.point.y != b.point.y { return if a.point.y < b.point.y { .Less } else { .Greater } }
+    a.ring.cmp(b.ring)
+}
+
+/// The root of a set, halving the path to it.
+priv fn root_of(mut parents: Vec<u64>, start: u64) -> u64 {
+    let at = start
+    while parents[at] != at {
+        parents[at] = parents[parents[at]]
+        at = parents[at]
+    }
+    at
+}

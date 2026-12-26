@@ -1,0 +1,178 @@
+// Exact sign predicates on f64 points. A floating-point filter settles almost every call; the rest
+// are summed as integers, so the answer is right for every finite input, subnormal or huge.
+namespace geometry
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+/// (3 + 16 eps) eps with eps = 2^-53: the bound of Shewchuk's first orient2d filter ("Adaptive
+/// Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates", 1997).
+const FILTER_RELATIVE: f64 = 3.3306690738754716e-16
+/// More than all the error that underflow can add to the filter's two products.
+const FILTER_ABSOLUTE: f64 = 1e-300
+/// Below this a product's rounding error may be too small to represent.
+const PRODUCT_MIN: f64 = 1e-280
+const PRODUCT_MAX: f64 = 1e300
+/// A sum of six products of two finite f64s spans at most 2 * 2045 + 106 + 3 bits.
+const LIMBS: u64 = 66
+
+/// 1 if `c` is left of the line from `a` to `b`, -1 if it is right of it, 0 if the three points are
+/// collinear. Exact for all finite coordinates. NaN and infinities are not allowed.
+@inline
+pub fn orientation(a: Point, b: Point, c: Point) -> i32 {
+    let left = (a.x - c.x) * (b.y - c.y)
+    let right = (a.y - c.y) * (b.x - c.x)
+    let determinant = left - right
+    let bound = FILTER_RELATIVE * (left.abs() + right.abs()) + FILTER_ABSOLUTE
+    // An overflow makes the bound infinite or NaN, and then neither test holds.
+    if determinant > bound { return 1 }
+    if -determinant > bound { return -1 }
+    orientation_exact(a, b, c)
+}
+
+@inline(never)
+priv fn orientation_exact(a: Point, b: Point, c: Point) -> i32 {
+    let ax = a.x - c.x
+    let ay = a.y - c.y
+    let bx = b.x - c.x
+    let by = b.y - c.y
+    let differences_exact = difference_is_exact(a.x, c.x, ax) && difference_is_exact(a.y, c.y, ay)
+        && difference_is_exact(b.x, c.x, bx) && difference_is_exact(b.y, c.y, by)
+    if differences_exact {
+        let left = ax * by
+        let right = ay * bx
+        // Rounding is monotonic: different rounded products are in the order of the exact ones.
+        if left.abs() < PRODUCT_MAX && right.abs() < PRODUCT_MAX && left != right {
+            return if left > right { 1 } else { -1 }
+        }
+        if left == right && left.abs() > PRODUCT_MIN && left.abs() < PRODUCT_MAX {
+            let left_error = std.f64.fma(ax, by, -left)
+            let right_error = std.f64.fma(ay, bx, -right)
+            return if left_error > right_error { 1 } else if left_error < right_error { -1 } else { 0 }
+        }
+        if (ax == 0.0 || by == 0.0) && (ay == 0.0 || bx == 0.0) { return 0 }
+    }
+    orientation_sum(a, b, c)
+}
+
+/// Whether `difference`, the rounded a - b, has no error (Knuth's two-sum).
+@inline
+priv fn difference_is_exact(a: f64, b: f64, difference: f64) -> bool {
+    let b_virtual = a - difference
+    let a_virtual = difference + b_virtual
+    // Infinities give NaN here, which is not equal to zero.
+    (a - a_virtual) + (b_virtual - b) == 0.0
+}
+
+/// The sign of ax by + ay cx + bx cy - ax cy - ay bx - by cx, with the positive and the negative terms
+/// added up as two wide integers.
+priv fn orientation_sum(a: Point, b: Point, c: Point) -> i32 {
+    let coordinates = [parts_of(a.x), parts_of(a.y), parts_of(b.x), parts_of(b.y), parts_of(c.x), parts_of(c.y)]
+    let exponent_min: u64 = 2047
+    for part in coordinates {
+        if part.mantissa != 0 && part.exponent < exponent_min { exponent_min = part.exponent }
+    }
+    let positive: [u64; 66] = [0; 66]
+    let negative: [u64; 66] = [0; 66]
+    let terms: [(u64, u64, bool); 6] = [
+        (0, 3, false), (1, 4, false), (2, 5, false), (0, 5, true), (1, 2, true), (3, 4, true)
+    ]
+    for term in terms {
+        let first = coordinates[term.0]
+        let second = coordinates[term.1]
+        if first.mantissa == 0 || second.mantissa == 0 { continue }
+        let shift = first.exponent + second.exponent - 2 * exponent_min
+        if (first.negative != second.negative) != term.2 {
+            add_product(mut negative, first.mantissa, second.mantissa, shift)
+        } else {
+            add_product(mut positive, first.mantissa, second.mantissa, shift)
+        }
+    }
+    for offset in 0..LIMBS {
+        let limb = LIMBS - 1 - offset
+        if positive[limb] > negative[limb] { return 1 }
+        if positive[limb] < negative[limb] { return -1 }
+    }
+    0
+}
+
+/// A finite f64 as mantissa * 2^(exponent - 1075).
+@derive(Copy)
+priv struct FloatParts {
+    mantissa: u64
+    exponent: u64
+    negative: bool
+}
+
+priv fn parts_of(value: f64) -> FloatParts {
+    let bits = value.to_bits()
+    let exponent = (bits >> 52) & 2047
+    assert exponent != 2047
+    let fraction = bits & 0xf_ffff_ffff_ffff
+    FloatParts {
+        mantissa: if exponent == 0 { fraction } else { fraction | (1 << 52) }
+        exponent: if exponent == 0 { 1 } else { exponent }
+        negative: bits >> 63 == 1
+    }
+}
+
+/// sum += a * b * 2^shift
+priv fn add_product(mut sum: [u64; 66], a: u64, b: u64, shift: u64) {
+    let product = std.u64.mul_wide(a, b)
+    let limb = shift / 64
+    let bit = shift % 64
+    let low = product.lo << bit
+    let middle = if bit == 0 { product.hi } else { (product.hi << bit) | (product.lo >> (64 - bit)) }
+    let high = if bit == 0 { 0u64 } else { product.hi >> (64 - bit) }
+    let carry = add_limb(mut sum, limb, low, false)
+    carry = add_limb(mut sum, limb + 1, middle, carry)
+    let at = limb + 2
+    if at < LIMBS { carry = add_limb(mut sum, at, high, carry) }
+    while carry {
+        at += 1
+        carry = add_limb(mut sum, at, 0, carry)
+    }
+}
+
+@inline
+priv fn add_limb(mut sum: [u64; 66], limb: u64, value: u64, carry: bool) -> bool {
+    let (total, overflow) = sum[limb].carrying_add(value, carry)
+    sum[limb] = total
+    overflow
+}
+
+/// How two closed segments meet.
+@derive(Copy, Eq, Show)
+pub enum Contact {
+    Apart
+    /// They cross at one point inside both.
+    Cross
+    /// They share points, among them an endpoint of one of them.
+    Touch
+}
+
+/// How segments ab and cd meet. Exact; either may be a single point.
+pub fn segment_contact(a: Point, b: Point, c: Point, d: Point) -> Contact {
+    let boxes_apart = greater(a.x, b.x) < lesser(c.x, d.x) || greater(c.x, d.x) < lesser(a.x, b.x)
+        || greater(a.y, b.y) < lesser(c.y, d.y) || greater(c.y, d.y) < lesser(a.y, b.y)
+    if boxes_apart { return .Apart }
+    let c_side = orientation(a, b, c)
+    let d_side = orientation(a, b, d)
+    if c_side == d_side && c_side != 0 { return .Apart }
+    let a_side = orientation(c, d, a)
+    let b_side = orientation(c, d, b)
+    if a_side == b_side && a_side != 0 { return .Apart }
+    if c_side != 0 && d_side != 0 && a_side != 0 && b_side != 0 { return .Cross }
+    // Collinear segments whose boxes meet do share a point.
+    .Touch
+}
+
+/// Whether `p` is on the closed segment ab.
+pub fn on_segment(p: Point, a: Point, b: Point) -> bool {
+    if p.x < lesser(a.x, b.x) || p.x > greater(a.x, b.x) { return false }
+    if p.y < lesser(a.y, b.y) || p.y > greater(a.y, b.y) { return false }
+    orientation(a, b, p) == 0
+}

@@ -1,0 +1,217 @@
+// A raster of one area, for asking it many things. Each cell is wholly outside, wholly inside, or may have
+// boundary in it. Most queries are far from the boundary and end here, whatever the size of the area; the
+// others go on to the exact predicates.
+//
+// A coordinate gets its cell by one subtraction, one multiplication and a cut to a whole number. Each of
+// them keeps order, rounding included, so everything between two coordinates is in the cells between
+// theirs. That makes the answers exact, and not only likely.
+namespace geometry
+
+const CELL_OUTSIDE: u8 = 0
+const CELL_MIXED: u8 = 1
+const CELL_INSIDE: u8 = 2
+
+/// A side has at most this many cells, which also keeps a sum of cells in 32 bits.
+const GRID_SIDE_MAX: u64 = 2048
+
+pub struct Grid {
+    bounds: Box
+    scale_x: f64
+    scale_y: f64
+    /// Cells along each side; 0 if the area cannot have a grid.
+    side: u64
+    /// Row by row from the lowest y, and in each from the lowest x.
+    cells: Vec<u8>
+    /// sums[(side + 1) * row + column] is the number of mixed cells before both `row` and `column`.
+    sums: Vec<u32>
+}
+
+pub fn Grid.new() -> Grid {
+    Grid { bounds: BOX_EMPTY, scale_x: 0.0, scale_y: 0.0, side: 0, cells: [], sums: [] }
+}
+
+/// Whether this grid can tell nothing.
+@inline
+pub fn Grid.is_empty(grid: Grid) -> bool { grid.side == 0 }
+
+/// Make this the grid of `area`, with about `count` cells. O(count): it is left empty if finding the
+/// boundary takes more steps than that, or if most cells have boundary in them, since it would help little.
+pub fn Grid.fill(mut grid: Grid, area: Area, count: u64) {
+    let side = std.num.min(count.isqrt() + 1, GRID_SIDE_MAX)
+    grid.bounds = area.bounds
+    grid.scale_x = side.to_f64() / (area.bounds.max_x - area.bounds.min_x)
+    grid.scale_y = side.to_f64() / (area.bounds.max_y - area.bounds.min_y)
+    // Not for an empty, a flat or an enormous area.
+    let has_scale = grid.scale_x > 0.0 && grid.scale_x < 1e300 && grid.scale_y > 0.0 && grid.scale_y < 1e300
+    grid.side = if has_scale { side } else { 0 }
+    if !has_scale { return }
+    grid.cells = Vec.filled(side * side, CELL_OUTSIDE)
+    if grid.mark_boundary(area, 2 * side * side) {
+        grid.settle_rest(area)
+        grid.add_up()
+        if 2 * grid.sums[grid.sums.len() - 1].to_u64() <= side * side { return }
+    }
+    grid.side = 0
+}
+
+@inline(always)
+priv fn cell_along(value: f64, min: f64, scale: f64, side: u64) -> u64 {
+    std.num.min(((value - min) * scale).to_u64(), side - 1)
+}
+
+@inline(always)
+priv fn Grid.column(grid: Grid, x: f64) -> u64 { cell_along(x, grid.bounds.min_x, grid.scale_x, grid.side) }
+
+@inline(always)
+priv fn Grid.row(grid: Grid, y: f64) -> u64 { cell_along(y, grid.bounds.min_y, grid.scale_y, grid.side) }
+
+/// Mark every cell that a boundary point is in, and perhaps some beside them. False if that takes more than
+/// about `steps_max` steps.
+priv fn Grid.mark_boundary(mut grid: Grid, area: Area, steps_max: u64) -> bool {
+    if area.tree.items.len() == 0 {
+        let cursor = area.cursor(BOX_ALL)
+        while area.next(mut cursor) is .Some(run) { grid.mark_run(area, run) }
+        return true
+    }
+    let steps: u64 = 0
+    // Go down the tree only as far as boxes are larger than a cell.
+    let tree = area.tree
+    let waiting: Vec<(u64, u64)> = [(tree.level_count - 1, 0)]
+    while waiting.len() > 0 {
+        steps += 1
+        if steps > steps_max { return false }
+        let (level, node) = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let bounds = tree.boxes[tree.level_starts[level] + node]
+        let (left, right) = (grid.column(bounds.min_x), grid.column(bounds.max_x))
+        let (bottom, top) = (grid.row(bounds.min_y), grid.row(bounds.max_y))
+        if left == right && bottom == top {
+            grid.cells[bottom * grid.side + left] = CELL_MIXED
+        } else if level == 0 {
+            grid.mark_run(area, area.run(node))
+            steps += RUN_EDGES
+        } else {
+            let first = node * FANOUT
+            let end = std.num.min(first + FANOUT, tree.level_starts[level] - tree.level_starts[level - 1])
+            for child in first..end { waiting.push((level - 1, child)) }
+        }
+    }
+    true
+}
+
+priv fn Grid.mark_run(mut grid: Grid, area: Area, run: Run) {
+    for i in run.start..run.end {
+        let a = area.points[i]
+        let b = area.points[i + 1]
+        if a.y <= b.y { grid.mark_edge(a, b) } else { grid.mark_edge(b, a) }
+    }
+}
+
+/// Mark the cells of the edge from `low` up to `high`, row by row.
+priv fn Grid.mark_edge(mut grid: Grid, low: Point, high: Point) {
+    let left = grid.column(lesser(low.x, high.x))
+    let right = grid.column(greater(low.x, high.x))
+    let bottom = grid.row(low.y)
+    let top = grid.row(high.y)
+    // In cells, from the corner of the grid. The rounding is far below one cell, so a cell more on either
+    // side makes up for it.
+    let x = (low.x - grid.bounds.min_x) * grid.scale_x
+    let y = (low.y - grid.bounds.min_y) * grid.scale_y
+    let height = (high.y - grid.bounds.min_y) * grid.scale_y - y
+    let slope = ((high.x - grid.bounds.min_x) * grid.scale_x - x) / height
+    for row in bottom..top + 1 {
+        let first = left
+        let last = right
+        if right - left > 2 && top > bottom {
+            let from = x + (greater(row.to_f64(), y) - y) * slope
+            let to = x + (lesser((row + 1).to_f64(), y + height) - y) * slope
+            first = std.num.max(left, (greater(lesser(from, to), 1.0) - 1.0).to_u64())
+            last = std.num.min(right, (greater(from, to) + 1.0).to_u64())
+        }
+        for column in first..last + 1 { grid.cells[row * grid.side + column] = CELL_MIXED }
+    }
+}
+
+/// Find out which of the unmarked cells are inside. Neighbours with no boundary in them are alike, so few
+/// have to be looked up.
+priv fn Grid.settle_rest(mut grid: Grid, area: Area) {
+    let side = grid.side
+    for row in 0..side {
+        let before = CELL_MIXED
+        for column in 0..side {
+            let at = row * side + column
+            if grid.cells[at] != CELL_MIXED {
+                if before == CELL_MIXED {
+                    let below = if row > 0 { grid.cells[at - side] } else { CELL_MIXED }
+                    before = if below != CELL_MIXED { below } else { grid.look_up(area, column, row) }
+                }
+                grid.cells[at] = before
+            }
+            before = grid.cells[at]
+        }
+    }
+}
+
+priv fn Grid.look_up(grid: Grid, area: Area, column: u64, row: u64) -> u8 {
+    let middle = Point {
+        x: grid.bounds.min_x + (column.to_f64() + 0.5) / grid.scale_x
+        y: grid.bounds.min_y + (row.to_f64() + 0.5) / grid.scale_y
+    }
+    // Where numbers are too coarse for the grid, this may be another cell.
+    if grid.column(middle.x) != column || grid.row(middle.y) != row { return CELL_MIXED }
+    match locate(area, middle) { .Outside => CELL_OUTSIDE, .Inside => CELL_INSIDE, .Boundary => CELL_MIXED }
+}
+
+priv fn Grid.add_up(mut grid: Grid) {
+    let side = grid.side
+    let width = side + 1
+    grid.sums = Vec.filled(width * width, 0)
+    for row in 0..side {
+        let in_row: u32 = 0
+        for column in 0..side {
+            in_row += if grid.cells[row * side + column] == CELL_MIXED { 1 } else { 0 }
+            grid.sums[(row + 1) * width + column + 1] = grid.sums[row * width + column + 1] + in_row
+        }
+    }
+}
+
+/// Where `p` is, or `Boundary` if only the exact predicate can tell.
+@inline
+pub fn Grid.location(grid: Grid, p: Point) -> Location {
+    let bounds = grid.bounds
+    if !(p.x >= bounds.min_x && p.x <= bounds.max_x && p.y >= bounds.min_y && p.y <= bounds.max_y) { return .Outside }
+    location_of_cell(grid.cells[grid.row(p.y) * grid.side + grid.column(p.x)])
+}
+
+/// Where all of `query` is, or `Boundary` if it may be in more than one place. It must meet the bounds of
+/// the area; what is beyond them is left out.
+@inline
+pub fn Grid.location_of_box(grid: Grid, query: Box) -> Location {
+    let common = box_common(grid.bounds, query)
+    let (left, right) = (grid.column(common.min_x), grid.column(common.max_x) + 1)
+    let (bottom, top) = (grid.row(common.min_y), grid.row(common.max_y) + 1)
+    let width = grid.side + 1
+    let mixed = (grid.sums[top * width + right] - grid.sums[bottom * width + right])
+        - (grid.sums[top * width + left] - grid.sums[bottom * width + left])
+    if mixed > 0 { return .Boundary }
+    location_of_cell(grid.cells[bottom * grid.side + left])
+}
+
+@inline(always)
+priv fn location_of_cell(cell: u8) -> Location {
+    if cell == CELL_OUTSIDE { .Outside } else if cell == CELL_INSIDE { .Inside } else { .Boundary }
+}
+
+/// Whether one of a few points of the first shell of `b` is known to be where `wanted` says. `b` is given
+/// by its slice of the collection's offsets.
+pub fn Grid.has_point(grid: Grid, points: [Point], rings: [u64], polygons: [u64], wanted: Location) -> bool {
+    let start = rings[polygons[0]]
+    let end = rings[polygons[0] + 1] - 1
+    let step = std.num.max((end - start + SAMPLES - 1) / SAMPLES, 1)
+    let at = start
+    while at < end {
+        if grid.location(points[at]) == wanted { return true }
+        at += step
+    }
+    false
+}

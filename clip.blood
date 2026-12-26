@@ -1,0 +1,1084 @@
+// Clip a valid geometry to an axis-aligned rectangle.
+//
+// Every ring is turned so that its polygon is on the left and cut into the chains that run inside the open
+// rectangle. Where a chain leaves, the outline of the result follows the rectangle counterclockwise to the
+// next chain that enters. What meets the rectangle only along its border or at a point leaves no trace.
+//
+// Which edges enter, through which side, and in what order they stand along it are decided exactly, from
+// input points. Only the cut points are rounded: they are exactly on their side, a few ulps from the edge
+// along it, and in the right order, though two may coincide. The rounded edge can still pass a vertex on the
+// wrong side, nearly always one within a few ulps of a side. So the surroundings of the rounded edges are
+// checked, and then, only if something is that near, the whole result. If it is not valid the rectangle is
+// shrunk by those few ulps, to have that vertex on its side.
+namespace geometry
+
+/// Clipped geometry in the layout of area.blood. Shells run counterclockwise and holes clockwise, unless
+/// the rectangle holds the whole geometry, which is then copied as it is.
+pub struct Clipped {
+    pub points: Vec<Point>
+    pub rings: Vec<u64>
+    pub polygons: Vec<u64>
+}
+
+pub fn Clipped.new() -> Clipped { Clipped { points: [], rings: [0], polygons: [0] } }
+
+/// A chain enters or leaves the rectangle here.
+@derive(Copy)
+priv struct Cut {
+    /// 0 bottom, 1 right, 2 top, 3 left. A corner belongs to the side that starts there.
+    side: u64
+    /// The input edge, from its end outside or on the border to its other end.
+    outer: Point
+    inner: Point
+    /// How far those are inward of the side's line.
+    outer_depth: f64
+    inner_depth: f64
+    enters: bool
+    /// Whether the cut point is not rounded.
+    is_exact: bool
+    entry: u64
+}
+
+/// Two rings of a polygon touch at `at`, which is on edge `edge` of this one.
+@derive(Copy)
+priv struct Meeting {
+    edge: u64
+    at: Point
+}
+
+/// Where a ring passes a point that another ring touches, with the ends of its edges there.
+@derive(Copy)
+priv struct Passage {
+    entry: u64
+    at: Point
+    behind: Point
+    ahead: Point
+}
+
+/// An edge of the outline with a cut at an end: from entry `from` to the next one.
+@derive(Copy)
+priv struct CutEdge {
+    low: Point
+    high: Point
+    rises: bool
+    from: u64
+}
+
+/// Consecutive edges of a ring that may enter the rectangle: edge i joins points i and i + 1.
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+    /// Whether they are known to be strictly inside, even after the rectangle has shrunk. If not, it is one edge.
+    is_inside: bool
+}
+
+/// The edges of one ring that may enter the rectangle: spans[start..end].
+@derive(Copy)
+priv struct RingPart {
+    ring: u64
+    is_shell: bool
+    interior_left: bool
+    start: u64
+    end: u64
+}
+
+/// One loop of the outline: points[start..end], closed.
+@derive(Copy)
+priv struct Loop {
+    start: u64
+    end: u64
+}
+
+/// Room to work in, to be used again for one clip after another.
+pub struct Clipper {
+    spans: Vec<Span>
+    parts: Vec<RingPart>
+    outline: Outline
+    loop_points: Vec<Point>
+    shells: Vec<Loop>
+    holes: Vec<Loop>
+    /// Every cut of the geometry, with the point it was given: those of a polygon in order around the border.
+    all_cuts: Vec<PlacedCut>
+    /// How many polygons those are of.
+    cut_polygons: u64
+    room: IndexRoom
+}
+
+pub fn Clipper.new() -> Clipper {
+    Clipper {
+        spans: [], parts: [], outline: Outline.new(), loop_points: [], shells: [], holes: [], all_cuts: [], cut_polygons: 0, room: IndexRoom.new()
+    }
+}
+
+/// A cut and the point that stands for it in the result.
+@derive(Copy)
+priv struct PlacedCut {
+    side: u64
+    /// How far along its side, counterclockwise.
+    along: f64
+    at: Point
+    outer: Point
+    inner: Point
+    is_exact: bool
+}
+
+/// Input points start..end, passed in that order or in reverse.
+@derive(Copy)
+priv struct Stretch {
+    start: u64
+    end: u64
+    forward: bool
+}
+
+/// The outline of the polygon being clipped: entries linked into loops.
+priv struct Outline {
+    bounds: Box
+    points: Vec<Point>
+    next: Vec<u64>
+    /// 1 + a number that entries at the same point share, or 0 for those known to be alone. From
+    /// STRETCH_FIRST on, the entry stands for all points of a stretch, none of them shared.
+    group: Vec<u64>
+    stretches: Vec<Stretch>
+    /// Entries that may be at the point of another.
+    shared: Vec<u64>
+    cuts: Vec<Cut>
+    passages: Vec<Passage>
+    /// For following the loops: the entries passed, and where in them each group is, or NO_ENTRY.
+    path: Vec<u64>
+    places: Vec<u64>
+}
+
+@derive(Eq, Copy)
+pub enum ClipOutcome {
+    Done
+    /// The outline does not close, which means that the input is not valid.
+    NotClosed
+    /// No valid result was found among the ways of rounding that were tried.
+    NotRepresentable
+}
+
+/// How far in a side may be moved for a valid result: this many times 2^-52 of the largest coordinate of
+/// the rectangle, and four times as far at each new attempt.
+const SHRINK_ULPS: f64 = 2.0
+const SHRINK_ATTEMPTS: u64 = 3
+/// No attempt moves a side by this many times the first distance.
+const SHRINK_REACH_MAX: f64 = 64.0
+
+const NO_ENTRY: u64 = 0xffff_ffff_ffff_ffff
+const STRETCH_FIRST: u64 = 0x8000_0000_0000_0000
+
+/// Add the part of `area` in `bounds` to `result` as polygons; nothing unless the outcome is `Done`.
+pub fn clip(area: Area, bounds: Box, mut clipper: Clipper, mut result: Clipped) -> ClipOutcome {
+    if area.is_empty() || !(bounds.min_x < bounds.max_x && bounds.min_y < bounds.max_y) { return .Done }
+    if box_union(area.bounds, bounds) == bounds {
+        copy_all(area, mut result)
+        return .Done
+    }
+    if !boxes_meet(area.bounds, bounds) { return .Done }
+    let reach = SHRINK_ULPS * std.f64.EPSILON * greater(greater(bounds.min_x.abs(), bounds.max_x.abs()), greater(bounds.min_y.abs(), bounds.max_y.abs()))
+    clipper.find_parts(area, bounds, SHRINK_REACH_MAX * reach)
+    let outcome = clipper.clip_rounded(area, bounds, reach, false, mut result)
+    if outcome == .NotRepresentable { outcome = clipper.clip_rounded(area, bounds, reach, true, mut result) }
+    outcome
+}
+
+/// Clip with rounded cuts, and with sides moved in by about `first_reach` or more if the result is not valid.
+/// If `snap`, cut edges go through the vertices that rounding may have moved them across, and all polygons
+/// are traced together: where rounding leaves no gap between two they are joined, and where it leaves no land
+/// a polygon is parted.
+priv fn Clipper.clip_rounded(mut clipper: Clipper, area: Area, bounds: Box, first_reach: f64, snap: bool, mut result: Clipped) -> ClipOutcome {
+    let points_before = result.points.len()
+    let rings_before = result.rings.len()
+    let polygons_before = result.polygons.len()
+    let tried = bounds
+    let reach = first_reach
+    for attempt in 0..SHRINK_ATTEMPTS + 1 {
+        let outcome = clipper.clip_polygons(area, tried, snap, mut result)
+        if outcome == .Done {
+            if !snap && clipper.keeps_apart(area, tried) { return .Done }
+            if validity(result.points, result.rings, result.polygons[polygons_before - 1..result.polygons.len()], mut clipper.room) == .Valid { return .Done }
+        }
+        result.points.truncate(points_before)
+        result.rings.truncate(rings_before)
+        result.polygons.truncate(polygons_before)
+        if outcome == .NotClosed { return .NotClosed }
+        tried = shrink_to_vertices(area, clipper.spans, bounds, reach)
+        reach = reach * 4.0
+        // A rectangle this thin has no area beyond rounding.
+        if !(tried.min_x < tried.max_x && tried.min_y < tried.max_y) { return .Done }
+    };
+    .NotRepresentable
+}
+
+/// `bounds` with each side moved in to the farthest vertex less than `reach` from it.
+priv fn shrink_to_vertices(area: Area, spans: [Span], bounds: Box, reach: f64) -> Box {
+    let shrunk = bounds
+    for span in spans {
+        if span.is_inside { continue }
+        for p in [area.points[span.start], area.points[span.end]] {
+            if p.x - bounds.min_x <= reach { shrunk.min_x = greater(shrunk.min_x, p.x) }
+            if p.y - bounds.min_y <= reach { shrunk.min_y = greater(shrunk.min_y, p.y) }
+            if bounds.max_x - p.x <= reach { shrunk.max_x = lesser(shrunk.max_x, p.x) }
+            if bounds.max_y - p.y <= reach { shrunk.max_y = lesser(shrunk.max_y, p.y) }
+        }
+    }
+    shrunk
+}
+
+priv fn copy_all(area: Area, mut result: Clipped) {
+    for polygon in 1..area.polygons.len() {
+        for ring in area.polygons[polygon - 1]..area.polygons[polygon] {
+            append_points(mut result.points, area.points[area.rings[ring]..area.rings[ring + 1]])
+            result.rings.push(result.points.len())
+        }
+        result.polygons.push(result.rings.len() - 1)
+    }
+}
+
+priv fn append_points(mut points: Vec<Point>, more: [Point]) {
+    let used = points.len()
+    points.reserve(more.len())
+    points.items.copy_from_slice(used, more, 0, more.len())
+}
+
+/// Whether rounding the cuts cannot have changed which side of an edge anything is on. It is false in doubt.
+///
+/// A rounded edge is nowhere farther than `reach` from its exact one, in x or in y. For something to be on its
+/// other side, there must be a vertex in the sliver between them, or another cut at its base.
+priv fn Clipper.keeps_apart(mut clipper: Clipper, area: Area, bounds: Box) -> bool {
+    let is_rounded = false
+    for cut in clipper.all_cuts { if !cut.is_exact { is_rounded = true } }
+    if !is_rounded { return true }
+    let reach = cut_reach(area, bounds)
+    if reach == 0.0 { return false }
+    if clipper.cut_polygons > 1 {
+        clipper.all_cuts.sort_by({ (a: PlacedCut, b: PlacedCut) -> Ordering => compare_placed(a, b) })
+    }
+    let before = clipper.all_cuts[clipper.all_cuts.len() - 1].at
+    for cut in clipper.all_cuts {
+        if (cut.at.x - before.x).abs() <= 4.0 * reach && (cut.at.y - before.y).abs() <= 4.0 * reach { return false }
+        before = cut.at
+    }
+    let found: Vec<Meeting> = []
+    for cut in clipper.all_cuts {
+        if !cut.is_exact && find_vertices_near(area, bounds, cut.outer, cut.inner, reach, true, mut found) { return false }
+    }
+    true
+}
+
+/// How far a rounded edge may be from its exact one, in x or in y; 0 if that cannot be told.
+priv fn cut_reach(area: Area, bounds: Box) -> f64 {
+    let whole = box_union(area.bounds, bounds)
+    let largest = greater(greater(-whole.min_x, whole.max_x), greater(-whole.min_y, whole.max_y))
+    // It is compared with products, and those must not overflow or lose digits at the other end.
+    if largest > 1e-140 && largest < 1e140 { CUT_REACH * std.f64.EPSILON * largest } else { 0.0 }
+}
+
+/// The error of `cut_point` in units of 2^-52 of the largest coordinate is less than this.
+const CUT_REACH: f64 = 8.0
+
+priv fn compare_placed(a: PlacedCut, b: PlacedCut) -> Ordering {
+    if a.side != b.side { return a.side.cmp(b.side) }
+    if a.along < b.along { .Less } else if a.along > b.along { .Greater } else { .Equal }
+}
+
+/// Whether a vertex, other than p and q themselves, may be within `reach` of the edge pq in the rectangle.
+/// Each one is added to `found` with the edge that ends there, or just the first if `any` will do.
+priv fn find_vertices_near(area: Area, bounds: Box, p: Point, q: Point, reach: f64, any: bool, mut found: Vec<Meeting>) -> bool {
+    let edge = box_common(box_of_segment(p, q), bounds)
+    let near = Box {
+        min_x: edge.min_x - reach, min_y: edge.min_y - reach, max_x: edge.max_x + reach, max_y: edge.max_y + reach
+    }
+    let x_extent = q.x - p.x
+    let y_extent = q.y - p.y
+    // Twice as much as the reach, for the rounding of the product itself.
+    let limit = 2.0 * reach * (x_extent.abs() + y_extent.abs())
+    if !(limit > 1e-290) { return true }
+    let found_before = found.len()
+    let cursor = area.cursor(near)
+    while area.next(mut cursor) is .Some(run) {
+        let ends = area.edges_near(run, near)
+        // Both ends of those edges.
+        ends = ends | (ends << 1)
+        while ends != 0 {
+            let at = run.start + ends.trailing_zeros()
+            ends = ends & (ends - 1)
+            let v = area.points[at]
+            if v == p || v == q || !is_in_box(near, v) { continue }
+            let product = x_extent * (v.y - p.y) - y_extent * (v.x - p.x)
+            if product.abs() > limit { continue }
+            if any { return true }
+            let edge_before = ring_previous(area.points, area.rings[run.ring], area.rings[run.ring + 1] - 1, at)
+            found.push(Meeting { edge: edge_before, at: v })
+        }
+    }
+    found.len() > found_before
+}
+
+@inline
+priv fn is_in_box(bounds: Box, p: Point) -> bool {
+    p.x >= bounds.min_x && p.x <= bounds.max_x && p.y >= bounds.min_y && p.y <= bounds.max_y
+}
+
+/// Find the rings with edges that may enter the rectangle, by number, and those edges. Only what is at
+/// least `margin` from the border counts as inside.
+priv fn Clipper.find_parts(mut clipper: Clipper, area: Area, bounds: Box, margin: f64) {
+    let deep = Box {
+        min_x: bounds.min_x + margin, min_y: bounds.min_y + margin, max_x: bounds.max_x - margin, max_y: bounds.max_y - margin
+    }
+    clipper.spans.clear()
+    clipper.parts.clear()
+    let cursor = area.cursor(bounds)
+    while area.next(mut cursor) is .Some(run) {
+        let is_deep = is_box_inside(deep, run.bounds)
+        let near = if is_deep { 0 } else { area.edges_near(run, bounds) }
+        if near == 0 && !is_deep { continue }
+        // The runs of a ring come one after another, in order.
+        if clipper.parts.len() == 0 || clipper.parts[clipper.parts.len() - 1].ring != run.ring {
+            clipper.parts.push(RingPart {
+                ring: run.ring, is_shell: run.is_shell, interior_left: area.interior_is_left(run)
+                start: clipper.spans.len(), end: clipper.spans.len()
+            })
+        }
+        if is_deep { clipper.add_deep_run(run) }
+        while near != 0 {
+            let i = run.start + near.trailing_zeros()
+            clipper.spans.push(Span { start: i, end: i + 1, is_inside: false })
+            near = near & (near - 1)
+        }
+        let last = clipper.parts.len() - 1
+        clipper.parts[last].end = clipper.spans.len()
+    }
+    clipper.parts.sort_by({ (a: RingPart, b: RingPart) -> Ordering => a.ring.cmp(b.ring) })
+}
+
+/// Add a run wholly inside to the last ring.
+priv fn Clipper.add_deep_run(mut clipper: Clipper, run: Run) {
+    if clipper.spans.len() > clipper.parts[clipper.parts.len() - 1].start {
+        let last = clipper.spans.len() - 1
+        if clipper.spans[last].is_inside && clipper.spans[last].end == run.start {
+            clipper.spans[last].end = run.end
+            return
+        }
+    }
+    clipper.spans.push(Span { start: run.start, end: run.end, is_inside: true })
+}
+
+@inline
+priv fn is_box_inside(bounds: Box, inner: Box) -> bool {
+    inner.min_x > bounds.min_x && inner.max_x < bounds.max_x && inner.min_y > bounds.min_y && inner.max_y < bounds.max_y
+}
+
+/// Add what is in the rectangle to `result`, with the cuts rounded. Every polygon has an outline of its own,
+/// unless edges `snap`. What is added may still be invalid if the outcome is `Done`.
+priv fn Clipper.clip_polygons(mut clipper: Clipper, area: Area, bounds: Box, snap: bool, mut result: Clipped) -> ClipOutcome {
+    clipper.outline.bounds = bounds
+    clipper.loop_points.clear()
+    clipper.shells.clear()
+    clipper.holes.clear()
+    clipper.all_cuts.clear()
+    clipper.cut_polygons = 0
+    let polygon: u64 = 1
+    let at: u64 = 0
+    while at < clipper.parts.len() {
+        while area.polygons[polygon] <= clipper.parts[at].ring { polygon += 1 }
+        let first = at
+        while at < clipper.parts.len() && (snap || clipper.parts[at].ring < area.polygons[polygon]) { at += 1 }
+        clipper.outline.clear()
+        if !clipper.outline.add_polygon(area, clipper.spans, clipper.parts[first..at], snap) || !clipper.outline.link_cuts() { return .NotClosed }
+        // Snapped edges may pass a vertex in an order that no valid outline has.
+        if !clipper.outline.link_passages() { return if snap { .NotRepresentable } else { .NotClosed } }
+        clipper.outline.join_across_cracks()
+        // Holes stay in `holes` if their polygon has no loop around them: it then holds the whole border.
+        let holes_first = clipper.holes.len()
+        clipper.outline.trace(area.points, mut clipper.loop_points, mut clipper.shells, mut clipper.holes)
+        if clipper.outline.cuts.len() > 0 { clipper.cut_polygons += 1 }
+        for cut in clipper.outline.cuts {
+            let at = clipper.outline.points[cut.entry]
+            clipper.all_cuts.push(PlacedCut {
+                side: cut.side, along: if cut.side == 0 { at.x } else if cut.side == 1 { at.y } else if cut.side == 2 { -at.x } else { -at.y }
+                at: at, outer: cut.outer, inner: cut.inner, is_exact: cut.is_exact
+            })
+        }
+        let is_cut = clipper.outline.cuts.len() > 0
+        // A loop with a cut that rounding moved across a vertex can run the wrong way round and pass for a hole,
+        // though it has land in it. So a hole outside every shell is never dropped.
+        if clipper.shells.len() == 0 && !(is_cut && clipper.holes.len() > holes_first) { continue }
+        if !write_polygons(clipper.loop_points, clipper.shells, clipper.holes[holes_first..clipper.holes.len()], mut result) {
+            return if is_cut { .NotRepresentable } else { .NotClosed }
+        }
+        clipper.holes.truncate(holes_first)
+        clipper.shells.clear()
+    }
+    if clipper.all_cuts.len() > 0 || !holds_border(area, bounds) { return if clipper.holes.len() == 0 { .Done } else { .NotClosed } }
+    let start = clipper.loop_points.len()
+    for corner in 0..5 { clipper.loop_points.push(corner_of(bounds, corner % 4)) }
+    clipper.shells.push(Loop { start: start, end: clipper.loop_points.len() })
+    if write_polygons(clipper.loop_points, clipper.shells, clipper.holes, mut result) { .Done } else { .NotClosed }
+}
+
+/// Whether a thin strip along the inside of the rectangle's border, which no edge enters, is in `area`.
+priv fn holds_border(area: Area, bounds: Box) -> bool {
+    let corner = corner_of(bounds, 0)
+    match locate(area, corner) {
+        .Outside => false
+        .Inside => true
+        .Boundary => match step_from(area, corner, corner_of(bounds, 1)) {
+            .Outside => false
+            .Inside => true
+            .AlongInteriorLeft => true
+            .AlongInteriorRight => false
+        }
+    }
+}
+
+/// Corner `number`, where side `number` starts.
+priv fn corner_of(bounds: Box, number: u64) -> Point {
+    Point {
+        x: if number == 1 || number == 2 { bounds.max_x } else { bounds.min_x }
+        y: if number >= 2 { bounds.max_y } else { bounds.min_y }
+    }
+}
+
+@inline
+priv fn is_inside(bounds: Box, p: Point) -> bool {
+    p.x > bounds.min_x && p.x < bounds.max_x && p.y > bounds.min_y && p.y < bounds.max_y
+}
+
+/// Whether the edge pq, with neither end inside the rectangle, passes through its interior.
+priv fn passes_through(bounds: Box, p: Point, q: Point) -> bool {
+    let edge = box_of_segment(p, q)
+    if !(edge.max_x > bounds.min_x && edge.min_x < bounds.max_x) { return false }
+    if !(edge.max_y > bounds.min_y && edge.min_y < bounds.max_y) { return false }
+    // The corners farthest to either side of the edge must be on different sides of it.
+    let first: u64 = if (p.x < q.x) == (p.y < q.y) { 1 } else { 0 }
+    let side = orientation(p, q, corner_of(bounds, first))
+    side != 0 && side == -orientation(p, q, corner_of(bounds, first + 2))
+}
+
+priv fn Outline.new() -> Outline {
+    Outline { bounds: BOX_EMPTY, points: [], next: [], group: [], stretches: [], shared: [], cuts: [], passages: [], path: [], places: [] }
+}
+
+priv fn Outline.clear(mut outline: Outline) {
+    outline.points.clear()
+    outline.next.clear()
+    outline.group.clear()
+    outline.stretches.clear()
+    outline.shared.clear()
+    outline.cuts.clear()
+    outline.passages.clear()
+}
+
+/// Add an entry between `last`, unless there is none, and what comes after it.
+@inline
+priv fn Outline.add(mut outline: Outline, p: Point, last: u64, forward: bool) -> u64 {
+    let entry = outline.points.len()
+    outline.points.push(p)
+    outline.group.push(0)
+    if last == NO_ENTRY {
+        outline.next.push(NO_ENTRY)
+    } else if forward {
+        outline.next.push(NO_ENTRY)
+        outline.next[last] = entry
+    } else {
+        outline.next.push(last)
+    }
+    entry
+}
+
+/// Add input points first..=end, which are strictly inside and touched by no other ring.
+priv fn Outline.add_stretch(mut outline: Outline, points: [Point], first: u64, end: u64, before: u64, forward: bool) -> u64 {
+    let last = before
+    if first < end {
+        last = outline.add(points[first], last, forward)
+        outline.group[last] = STRETCH_FIRST + outline.stretches.len()
+        outline.stretches.push(Stretch { start: first, end: end, forward: forward })
+    }
+    // The last one by itself, since the edge from it may be cut, and that needs to know its ends.
+    outline.add(points[end], last, forward)
+}
+
+/// Add the rings of one polygon, or of all if edges `snap`. False if a ring does not leave as often as it enters.
+priv fn Outline.add_polygon(mut outline: Outline, area: Area, spans: [Span], parts: [RingPart], snap: bool) -> bool {
+    let meetings: Vec<Meeting> = []
+    // A polygon wholly inside comes out as it is, and rings can only touch if there are several.
+    let is_cut = snap || !parts[0].is_shell || !stays_inside(outline.bounds, area, spans[parts[0].start..parts[0].end])
+    if is_cut && (snap || parts.len() > 1) { find_meetings(area, outline.bounds, spans, parts, snap, mut meetings) }
+    for part in parts {
+        if !outline.add_ring(area, part, spans[part.start..part.end], meetings) { return false }
+    }
+    true
+}
+
+priv fn stays_inside(bounds: Box, area: Area, spans: [Span]) -> bool {
+    for span in spans { if !span.is_inside && !is_inside(bounds, area.points[span.end]) { return false } }
+    true
+}
+
+/// Find where the rings touch inside the rectangle, by edge and then along the edge.
+priv fn find_meetings(area: Area, bounds: Box, spans: [Span], parts: [RingPart], snap: bool, mut meetings: Vec<Meeting>) {
+    let ring_first = parts[0].ring
+    let ring_last = parts[parts.len() - 1].ring
+    for part in parts {
+        // Of two rings of one polygon that touch, one is a hole.
+        if part.is_shell && !snap { continue }
+        let near = BOX_EMPTY
+        for span in spans[part.start..part.end] { near = box_union(near, box_of_points(area.points, span.start, span.end)) }
+        if !has_other_ring(area, box_common(near, bounds), part.ring, ring_first, ring_last) { continue }
+        for span in spans[part.start..part.end] {
+            for i in span.start..span.end { find_edge_meetings(area, bounds, i, part.ring, ring_first, ring_last, mut meetings) }
+        }
+    }
+    if snap { find_snaps(area, bounds, spans, mut meetings) }
+    meetings.sort_by({ (a: Meeting, b: Meeting) -> Ordering => if a.edge != b.edge { a.edge.cmp(b.edge) } else { compare_points(a.at, b.at) } })
+}
+
+/// Make each edge that is cut meet the vertices inside the rectangle that its rounding may touch.
+priv fn find_snaps(area: Area, bounds: Box, spans: [Span], mut meetings: Vec<Meeting>) {
+    let reach = cut_reach(area, bounds)
+    if reach == 0.0 { return }
+    let near: Vec<Meeting> = []
+    for span in spans {
+        if span.is_inside { continue }
+        let p = area.points[span.start]
+        let q = area.points[span.end]
+        if p == q || (is_inside(bounds, p) && is_inside(bounds, q)) { continue }
+        near.clear()
+        if !find_vertices_near(area, bounds, p, q, reach, false, mut near) { continue }
+        for vertex in near {
+            if !is_inside(bounds, vertex.at) || !is_between(vertex.at, p, q) { continue }
+            meetings.push(vertex)
+            meetings.push(Meeting { edge: span.start, at: vertex.at })
+        }
+    }
+}
+
+/// Whether `v`, which is near the edge pq, is beside it and not beyond one of its ends.
+priv fn is_between(v: Point, p: Point, q: Point) -> bool {
+    let x_extent = q.x - p.x
+    let y_extent = q.y - p.y
+    (v.x - p.x) * x_extent + (v.y - p.y) * y_extent > 0.0 && (v.x - q.x) * x_extent + (v.y - q.y) * y_extent < 0.0
+}
+
+/// Whether an edge of rings ring_first..=ring_last, other than `ring`, may be in `near`.
+priv fn has_other_ring(area: Area, near: Box, ring: u64, ring_first: u64, ring_last: u64) -> bool {
+    let cursor = area.cursor(near)
+    while area.next(mut cursor) is .Some(run) {
+        if run.ring == ring || run.ring < ring_first || run.ring > ring_last { continue }
+        if area.edges_near(run, near) != 0 { return true }
+    }
+    false
+}
+
+/// Find where edge i, of ring `ring`, touches the others of rings ring_first..=ring_last.
+priv fn find_edge_meetings(
+    area: Area, bounds: Box, i: u64, ring: u64, ring_first: u64, ring_last: u64, mut meetings: Vec<Meeting>
+) {
+    let a = area.points[i]
+    let b = area.points[i + 1]
+    if a == b { return }
+    let near = box_common(box_of_segment(a, b), bounds)
+    let cursor = area.cursor(near)
+    while area.next(mut cursor) is .Some(run) {
+        if run.ring == ring || run.ring < ring_first || run.ring > ring_last { continue }
+        let found = area.edges_near(run, near)
+        while found != 0 {
+            let j = run.start + found.trailing_zeros()
+            found = found & (found - 1)
+            let c = area.points[j]
+            let d = area.points[j + 1]
+            if c == d || segment_contact(a, b, c, d) == .Apart { continue }
+            let at = if on_segment(a, c, d) { a } else if on_segment(b, c, d) { b } else if on_segment(c, a, b) { c } else { d }
+            if !is_inside(bounds, at) { continue }
+            meetings.push(Meeting { edge: i, at: at })
+            meetings.push(Meeting { edge: j, at: at })
+        }
+    }
+}
+
+priv fn compare_points(a: Point, b: Point) -> Ordering {
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    if a.y != b.y { return if a.y < b.y { .Less } else { .Greater } };
+    .Equal
+}
+
+/// Add the chains of a ring, or all of it if it stays inside.
+priv fn Outline.add_ring(mut outline: Outline, area: Area, part: RingPart, spans: [Span], meetings: [Meeting]) -> bool {
+    let bounds = outline.bounds
+    let forward = part.interior_left
+    // Start after an edge that ends outside, so that no chain is met in the middle.
+    let first: u64 = 0
+    while first < spans.len() && (spans[first].is_inside || is_inside(bounds, area.points[spans[first].end])) { first += 1 }
+    let is_whole = first == spans.len()
+    if is_whole { first = 0 }
+    let whole_first = outline.points.len()
+    let last = NO_ENTRY
+    for number in 1..spans.len() + 1 {
+        let at = first + number
+        let span = spans[if at < spans.len() { at } else { at - spans.len() }]
+        if span.is_inside && meetings.len() == 0 {
+            if !is_whole && last == NO_ENTRY { return false }
+            last = outline.add_stretch(area.points, span.start + 1, span.end, last, forward)
+            continue
+        }
+        for i in span.start..span.end {
+            let p = area.points[i]
+            let q = area.points[i + 1]
+            if p == q { continue }
+            let ends_inside = is_inside(bounds, q)
+            if !is_whole && !is_inside(bounds, p) {
+                if last != NO_ENTRY { return false }
+                if !ends_inside && !passes_through(bounds, p, q) { continue }
+                last = outline.add_cut(p, q, NO_ENTRY, forward)
+            } else if !is_whole && last == NO_ENTRY {
+                return false
+            }
+            if meetings.len() > 0 { last = outline.add_passages(p, q, meetings_on(meetings, i), last, forward) }
+            if ends_inside {
+                last = outline.add(q, last, forward)
+                if meetings.len() > 0 && has_meeting(meetings, i, q) {
+                    let ahead = area.points[ring_next(area.points, area.rings[part.ring], area.rings[part.ring + 1] - 1, i + 1)]
+                    outline.add_passage(last, p, ahead, forward)
+                }
+            } else {
+                outline.add_cut(q, p, last, forward)
+                last = NO_ENTRY
+            }
+        }
+    }
+    if !is_whole { return last == NO_ENTRY }
+    if last == NO_ENTRY { return false }
+    if forward { outline.next[last] = whole_first } else { outline.next[whole_first] = last }
+    true
+}
+
+/// The meetings on edge `edge`.
+priv fn meetings_on(meetings: [Meeting], edge: u64) -> [Meeting] {
+    let start = first_meeting(meetings, edge)
+    meetings[start..first_meeting(meetings, edge + 1)]
+}
+
+priv fn first_meeting(meetings: [Meeting], edge: u64) -> u64 {
+    let low: u64 = 0
+    let high = meetings.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if meetings[middle].edge < edge { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn has_meeting(meetings: [Meeting], edge: u64, p: Point) -> bool {
+    let at = first_meeting(meetings, edge)
+    while at < meetings.len() && meetings[at].edge == edge {
+        if meetings[at].at == p { return true }
+        at += 1
+    }
+    false
+}
+
+/// Add an entry for each meeting between the ends of the edge pq.
+priv fn Outline.add_passages(mut outline: Outline, p: Point, q: Point, meetings: [Meeting], before: u64, forward: bool) -> u64 {
+    let last = before
+    let ascending = compare_points(p, q) == .Less
+    for number in 0..meetings.len() {
+        let at = meetings[if ascending { number } else { meetings.len() - 1 - number }].at
+        if at == p || at == q || (last != NO_ENTRY && outline.points[last] == at) { continue }
+        last = outline.add(at, last, forward)
+        outline.add_passage(last, p, q, forward)
+    }
+    last
+}
+
+priv fn Outline.add_passage(mut outline: Outline, entry: u64, behind: Point, ahead: Point, forward: bool) {
+    let at = outline.points[entry]
+    outline.passages.push(Passage {
+        entry: entry, at: at, behind: if forward { behind } else { ahead }, ahead: if forward { ahead } else { behind }
+    })
+    outline.shared.push(entry)
+}
+
+/// Cut the edge from `outer`, outside or on the border, to `inner` where it enters the rectangle.
+priv fn Outline.add_cut(mut outline: Outline, outer: Point, inner: Point, last: u64, forward: bool) -> u64 {
+    let bounds = outline.bounds
+    let side: u64 = 0
+    let at_corner = false
+    let beyond_x = outer.x <= bounds.min_x || outer.x >= bounds.max_x
+    let beyond_y = outer.y <= bounds.min_y || outer.y >= bounds.max_y
+    if beyond_x && beyond_y {
+        let right = outer.x >= bounds.max_x
+        let corner: u64 = if outer.y <= bounds.min_y { if right { 1 } else { 0 } } else if right { 2 } else { 3 }
+        // The corner is left of the edge if that comes in through the side starting there.
+        let turn = orientation(outer, inner, corner_of(bounds, corner))
+        side = if turn < 0 { (corner + 3) % 4 } else { corner }
+        at_corner = turn == 0
+    } else if beyond_x {
+        side = if outer.x <= bounds.min_x { 3 } else { 1 }
+    } else {
+        side = if outer.y <= bounds.min_y { 0 } else { 2 }
+    }
+    let outer_depth = depth_of(side, outer)
+    let is_on_side = outer_depth == depth_of(side, corner_of(bounds, side))
+    let at = if at_corner { corner_of(bounds, side) } else if is_on_side { outer } else { cut_point(bounds, side, outer, inner) }
+    let entry = outline.add(at, last, forward)
+    outline.shared.push(entry)
+    outline.cuts.push(Cut {
+        side: side, outer: outer, inner: inner, outer_depth: outer_depth, inner_depth: depth_of(side, inner)
+        enters: (last == NO_ENTRY) == forward, is_exact: at_corner || is_on_side, entry: entry
+    })
+    entry
+}
+
+/// How far inward `p` is, seen from the line of a side.
+priv fn depth_of(side: u64, p: Point) -> f64 {
+    if side == 0 { p.y } else if side == 1 { -p.x } else if side == 2 { -p.y } else { p.x }
+}
+
+/// Where an edge crosses a side, rounded along the side but never past the ends of either.
+priv fn cut_point(bounds: Box, side: u64, outer: Point, inner: Point) -> Point {
+    let edge = box_common(box_of_segment(outer, inner), bounds)
+    if side == 0 || side == 2 {
+        let y = if side == 0 { bounds.min_y } else { bounds.max_y }
+        let x = crossing(outer.y, outer.x, inner.y, inner.x, y)
+        return Point { x: lesser(greater(x, edge.min_x), edge.max_x), y: y }
+    }
+    let x = if side == 3 { bounds.min_x } else { bounds.max_x }
+    let y = crossing(outer.x, outer.y, inner.x, inner.y, x);
+    Point { x: x, y: lesser(greater(y, edge.min_y), edge.max_y) }
+}
+
+/// The height at `x` of the line through (a_x, a_y) and (b_x, b_y), from the nearer of the two.
+priv fn crossing(a_x: f64, a_y: f64, b_x: f64, b_y: f64, x: f64) -> f64 {
+    if (x - a_x).abs() <= (b_x - x).abs() { return a_y + (x - a_x) / (b_x - a_x) * (b_y - a_y) }
+    b_y + (x - b_x) / (a_x - b_x) * (a_y - b_y)
+}
+
+/// Sort the cuts around the border and join each one that leaves to the next, which must enter.
+priv fn Outline.link_cuts(mut outline: Outline) -> bool {
+    let count = outline.cuts.len()
+    if count == 0 { return true }
+    outline.cuts.sort_by({ (a: Cut, b: Cut) -> Ordering => compare_cuts(a, b) })
+    outline.order_cut_points()
+    for number in 0..count {
+        let cut = outline.cuts[number]
+        if cut.enters { continue }
+        let following = outline.cuts[(number + 1) % count]
+        if !following.enters { return false }
+        let sides = if number + 1 < count { following.side - cut.side } else { following.side + 4 - cut.side }
+        let last = cut.entry
+        for step in 0..sides {
+            last = outline.add(corner_of(outline.bounds, (cut.side + step + 1) % 4), last, true)
+            outline.shared.push(last)
+        }
+        outline.next[last] = following.entry
+    }
+    true
+}
+
+/// The order of two cuts counterclockwise around the border; at the same point, the order just inside it.
+/// The edges do not cross, so any depth that both reach can be used to compare them.
+priv fn compare_cuts(a: Cut, b: Cut) -> Ordering {
+    if a.side != b.side { return a.side.cmp(b.side) }
+    let turn = if a.inner_depth <= b.inner_depth { orientation(b.outer, b.inner, a.inner) } else { -orientation(a.outer, a.inner, b.inner) }
+    if turn == 0 {
+        turn = if a.outer_depth >= b.outer_depth { orientation(b.outer, b.inner, a.outer) } else { -orientation(a.outer, a.inner, b.outer) }
+    }
+    if turn > 0 { .Less } else if turn < 0 { .Greater } else { .Equal }
+}
+
+/// Undo what rounding did to the order of the cut points along each side.
+priv fn Outline.order_cut_points(mut outline: Outline) {
+    let count = outline.cuts.len()
+    for number in 1..count { outline.hold_back(number, number - 1, false) }
+    for number in 1..count { outline.hold_back(count - 1 - number, count - number, true) }
+}
+
+/// Move the cut `number` to its neighbour if it is on the wrong side of it, unless it is exact.
+priv fn Outline.hold_back(mut outline: Outline, number: u64, neighbour: u64, neighbour_follows: bool) {
+    let cut = outline.cuts[number]
+    let other = outline.cuts[neighbour]
+    if cut.side != other.side || cut.is_exact { return }
+    let p = outline.points[cut.entry]
+    let limit = outline.points[other.entry]
+    // Along a side the coordinate rises on the bottom and the right, and falls on the others.
+    let rise = if cut.side == 0 { p.x - limit.x } else if cut.side == 1 { p.y - limit.y } else if cut.side == 2 { limit.x - p.x } else { limit.y - p.y }
+    if (neighbour_follows && rise > 0.0) || (!neighbour_follows && rise < 0.0) { outline.points[cut.entry] = limit }
+}
+
+/// Where rings touch, lead each one that arrives into the next edge clockwise, so that the outline of
+/// every piece keeps to itself. False if two are led into the same edge, as can happen where rings cross.
+priv fn Outline.link_passages(mut outline: Outline) -> bool {
+    if outline.passages.len() == 0 { return true }
+    outline.passages.sort_by({ (a: Passage, b: Passage) -> Ordering => compare_points(a.at, b.at) })
+    let start: u64 = 0
+    while start < outline.passages.len() {
+        let end = start + 1
+        while end < outline.passages.len() && outline.passages[end].at == outline.passages[start].at { end += 1 }
+        let following = [outline.next[outline.passages[i].entry] for i in start..end]
+        for i in start..end {
+            let arriving = outline.passages[i]
+            let best = start
+            for j in start + 1..end {
+                if turns_before(arriving.at, arriving.behind, outline.passages[best].ahead, outline.passages[j].ahead) { best = j }
+            }
+            if following[best - start] == NO_ENTRY { return false }
+            outline.next[arriving.entry] = following[best - start]
+            following[best - start] = NO_ENTRY
+        }
+        start = end
+    }
+    true
+}
+
+/// Two sides of a gap narrower than the rounding can become one edge, passed in both directions. Leave out
+/// both, which joins what is on either side.
+priv fn Outline.join_across_cracks(mut outline: Outline) {
+    let count = outline.cuts.len()
+    let any_shared = false
+    for i in 1..count {
+        if outline.points[outline.cuts[i - 1].entry] == outline.points[outline.cuts[i].entry] { any_shared = true }
+    }
+    if !any_shared { return }
+    let before = Vec.filled<u64>(outline.points.len(), NO_ENTRY)
+    for entry in 0..outline.points.len() { before[outline.next[entry]] = entry }
+    let edges: Vec<CutEdge> = []
+    for cut in outline.cuts {
+        let from = if cut.enters { cut.entry } else { before[cut.entry] }
+        let p = outline.points[from]
+        let q = outline.points[outline.next[from]]
+        let rises = compare_points(p, q) == .Less
+        edges.push(CutEdge { low: if rises { p } else { q }, high: if rises { q } else { p }, rises: rises, from: from })
+    }
+    edges.sort_by({ (a: CutEdge, b: CutEdge) -> Ordering => compare_cut_edges(a, b) })
+    // The edges between the same points stand together, those that rise last. Pair them from both ends.
+    let start: u64 = 0
+    while start < edges.len() {
+        let end = start + 1
+        while end < edges.len() && edges[end].low == edges[start].low && edges[end].high == edges[start].high { end += 1 }
+        let falling = start
+        let rising = end - 1
+        while falling < rising && !edges[falling].rises && edges[rising].rises {
+            outline.leave_out(edges[falling].from, edges[rising].from, mut before)
+            falling += 1
+            rising = rising - 1
+            // An edge between two cuts is listed twice.
+            while falling < rising && edges[falling].from == edges[falling - 1].from { falling += 1 }
+            while falling < rising && edges[rising].from == edges[rising + 1].from { rising = rising - 1 }
+        }
+        start = end
+    }
+}
+
+/// Leave out the edges that started at two entries and are each other's reverse. For an entry left out,
+/// `standing` gets the one that its next edge starts from now.
+priv fn Outline.leave_out(mut outline: Outline, first_from: u64, second_from: u64, mut standing: [u64]) {
+    // An entry stands in for one left out before it, so this ends.
+    let first = first_from
+    while outline.next[first] == NO_ENTRY { first = standing[first] }
+    let second = second_from
+    while outline.next[second] == NO_ENTRY { second = standing[second] }
+    let first_end = outline.next[first]
+    let second_end = outline.next[second]
+    // Nothing is left between them.
+    if first_end == first || second_end == second { return }
+    // There and straight back is parted from the rest when the loops are followed.
+    if first_end == second || second_end == first { return }
+    let after_first = outline.next[first_end]
+    outline.next[first] = outline.next[second_end]
+    outline.next[second] = after_first
+    outline.next[first_end] = NO_ENTRY
+    outline.next[second_end] = NO_ENTRY
+    standing[first_end] = second
+    standing[second_end] = first
+}
+
+priv fn compare_cut_edges(a: CutEdge, b: CutEdge) -> Ordering {
+    if a.low != b.low { return compare_points(a.low, b.low) }
+    if a.high != b.high { return compare_points(a.high, b.high) }
+    if a.rises != b.rises { return if b.rises { .Less } else { .Greater } }
+    a.from.cmp(b.from)
+}
+
+/// Give entries at the same point a number in common.
+priv fn Outline.group_shared(mut outline: Outline) -> u64 {
+    let places = [Passage { entry: e, at: outline.points[e], behind: outline.points[e], ahead: outline.points[e] } for e in outline.shared]
+    places.sort_by({ (a: Passage, b: Passage) -> Ordering => compare_points(a.at, b.at) })
+    let groups: u64 = 0
+    for i in 0..places.len() {
+        if i == 0 || places[i].at != places[i - 1].at { groups += 1 }
+        outline.group[places[i].entry] = groups
+    }
+    groups
+}
+
+/// Follow the links and write each loop out, parting loops that pass a point twice.
+priv fn Outline.trace(mut outline: Outline, input: [Point], mut points: Vec<Point>, mut shells: Vec<Loop>, mut holes: Vec<Loop>) {
+    let groups = outline.group_shared()
+    outline.places.clear()
+    outline.path.clear()
+    for _ in 0..groups + 1 { outline.places.push(NO_ENTRY) }
+    for first in 0..outline.points.len() {
+        let entry = first
+        // A followed entry has no next one any more.
+        while outline.next[entry] != NO_ENTRY {
+            let group = outline.group[entry]
+            if group != 0 && group < STRETCH_FIRST {
+                if outline.places[group] != NO_ENTRY { outline.part_loop(outline.places[group], input, mut points, mut shells, mut holes) }
+                outline.places[group] = outline.path.len()
+            }
+            outline.path.push(entry)
+            let next = outline.next[entry]
+            outline.next[entry] = NO_ENTRY
+            entry = next
+        }
+        if outline.path.len() > 0 { outline.part_loop(0, input, mut points, mut shells, mut holes) }
+    }
+}
+
+/// Write the path from `start` on out as a loop, and forget it.
+priv fn Outline.part_loop(
+    mut outline: Outline, start: u64, input: [Point], mut points: Vec<Point>, mut shells: Vec<Loop>, mut holes: Vec<Loop>
+) {
+    outline.add_loop(start, input, mut points, mut shells, mut holes)
+    for passed in outline.path[start..outline.path.len()] {
+        let group = outline.group[passed]
+        if group < STRETCH_FIRST { outline.places[group] = NO_ENTRY }
+    }
+    outline.path.truncate(start)
+}
+
+/// Add a point of a loop from points[start] on, unless it repeats the one before. Answers the position of
+/// the lowest of the leftmost points.
+@inline(always)
+priv fn add_loop_point(mut points: Vec<Point>, start: u64, corner: u64, p: Point) -> u64 {
+    let end = points.len()
+    if end == start {
+        points.push(p)
+        return start
+    }
+    if points[end - 1] == p { return corner }
+    points.push(p)
+    if is_lower_left(p, points[corner]) { end } else { corner }
+}
+
+/// Write the path from `path_start` on as a closed ring without repeats, unless it has no area.
+priv fn Outline.add_loop(
+    outline: Outline, path_start: u64, input: [Point], mut points: Vec<Point>, mut shells: Vec<Loop>, mut holes: Vec<Loop>
+) {
+    let start = points.len()
+    let corner = start
+    for entry in outline.path[path_start..outline.path.len()] {
+        if outline.group[entry] < STRETCH_FIRST {
+            corner = add_loop_point(mut points, start, corner, outline.points[entry])
+            continue
+        }
+        let stretch = outline.stretches[outline.group[entry] - STRETCH_FIRST]
+        let part = input[stretch.start..stretch.end]
+        for i in 0..part.len() {
+            corner = add_loop_point(mut points, start, corner, part[if stretch.forward { i } else { part.len() - 1 - i }])
+        }
+    }
+    while points.len() > start + 1 && points[points.len() - 1] == points[start] { points.truncate(points.len() - 1) }
+    let end = points.len()
+    if end < start + 3 {
+        points.truncate(start)
+        return
+    }
+    let before = points[if corner == start { end - 1 } else { corner - 1 }]
+    let after = points[if corner + 1 == end { start } else { corner + 1 }]
+    let turn = orientation(before, points[corner], after)
+    if turn == 0 {
+        points.truncate(start)
+        return
+    }
+    let closing = points[start]
+    points.push(closing)
+    let added = Loop { start: start, end: end + 1 }
+    if turn > 0 { shells.push(added) } else { holes.push(added) }
+}
+
+/// Write each shell with the holes in it. False if a hole is in none.
+priv fn write_polygons(points: [Point], shells: [Loop], holes: [Loop], mut result: Clipped) -> bool {
+    // Pairs of shell and hole, to be sorted by shell.
+    let owned: Vec<(u64, u64)> = []
+    if shells.len() == 1 {
+        for hole in 0..holes.len() { owned.push((0, hole)) }
+    } else if holes.len() > 0 {
+        if !find_owners(points, shells, holes, mut owned) { return false }
+        owned.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    }
+    let at: u64 = 0
+    for shell in 0..shells.len() {
+        write_ring(points, shells[shell], mut result)
+        while at < owned.len() && owned[at].0 == shell {
+            write_ring(points, holes[owned[at].1], mut result)
+            at += 1
+        }
+        result.polygons.push(result.rings.len() - 1)
+    }
+    true
+}
+
+priv fn write_ring(points: [Point], source: Loop, mut result: Clipped) {
+    append_points(mut result.points, points[source.start..source.end])
+    result.rings.push(result.points.len())
+}
+
+/// Find the innermost shell around each hole.
+priv fn find_owners(points: [Point], shells: [Loop], holes: [Loop], mut owned: Vec<(u64, u64)>) -> bool {
+    let shell_points: Vec<Point> = []
+    let rings: Vec<u64> = [0]
+    let boxes: Vec<Box> = []
+    for shell in shells {
+        boxes.push(box_of_points(points, shell.start, shell.end - 1))
+        for p in points[shell.start..shell.end] { shell_points.push(p) }
+        rings.push(shell_points.len())
+    }
+    let polygons = [i for i in 0..rings.len()]
+    let room = IndexRoom.new()
+    room.index(shell_points, rings, polygons)
+    let area = Area.new(shell_points, rings, polygons, BOX_ALL, room.boxes, room.items)
+    for hole in 0..holes.len() {
+        let owner = NO_ENTRY
+        for p in points[holes[hole].start..holes[hole].end] {
+            owner = ring_around(area, boxes, p)
+            if owner != NO_ENTRY { break }
+        }
+        if owner == NO_ENTRY { return false }
+        owned.push((owner, hole))
+    }
+    true
+}
+
+/// The innermost ring that `p` is in, or `NO_ENTRY` if it is on a ring or in none. `boxes` has the box of each.
+priv fn ring_around(area: Area, boxes: [Box], p: Point) -> u64 {
+    // The rings that a ray from p crosses, once for each run that turns `inside` over.
+    let crossed: Vec<u64> = []
+    let cursor = area.cursor(Box { min_x: p.x, min_y: p.y, max_x: std.f64.INFINITY, max_y: p.y })
+    while area.next(mut cursor) is .Some(run) {
+        let inside = false
+        if run_crosses_ray(area, run.start, run.end, p, mut inside) { return NO_ENTRY }
+        if inside { crossed.push(run.ring) }
+    }
+    crossed.sort_by({ (a: u64, b: u64) -> Ordering => a.cmp(b) })
+    let innermost = NO_ENTRY
+    let extent_least = std.f64.INFINITY
+    let start: u64 = 0
+    while start < crossed.len() {
+        let end = start + 1
+        while end < crossed.len() && crossed[end] == crossed[start] { end += 1 }
+        if (end - start) % 2 == 1 {
+            // One of these rings is in the next, so its box is the smaller one.
+            let box = boxes[crossed[start]]
+            let extent = box.max_x - box.min_x + (box.max_y - box.min_y)
+            if innermost == NO_ENTRY || extent < extent_least {
+                innermost = crossed[start]
+                extent_least = extent
+            }
+        }
+        start = end
+    }
+    innermost
+}

@@ -1,0 +1,339 @@
+// The C library: batch calls over arrays the caller owns, each slice passed as (pointer, length). A call
+// that traps returns 0 or nothing; blood_last_trap_code tells it apart. No state is kept between calls,
+// so any number of threads may read the same arrays.
+namespace geometry.library
+
+const RELATION_INTERSECTS: u64 = 0
+const RELATION_COVERS: u64 = 1
+const RELATION_CONTAINS: u64 = 2
+/// From this many queries of one geometry in a row, a grid of it costs less than it saves.
+const GRID_QUERIES_MIN: u64 = 64
+const GRID_CELLS_PER_QUERY: u64 = 2
+
+/// A collection as it comes in. `spans` holds, for each geometry and then the end, where its index
+/// starts in `items` and in `boxes`; `bounds` has the bounds of each.
+struct Collection {
+    points: [geometry.Point]
+    rings: [u64]
+    polygons: [u64]
+    geometries: [u64]
+    bounds: [geometry.Box]
+    spans: [u64]
+    boxes: [geometry.Box]
+    items: [u64]
+}
+
+fn Collection.area(collection: Collection, at: u64) -> geometry.Area {
+    let spans = collection.spans
+    geometry.Area.new(
+        collection.points, collection.rings, collection.polygons_of(at), collection.bounds[at]
+        collection.boxes[spans[2 * at + 1]..spans[2 * at + 3]], collection.items[spans[2 * at]..spans[2 * at + 2]]
+    )
+}
+
+@inline
+fn Collection.polygons_of(collection: Collection, at: u64) -> [u64] {
+    collection.polygons[collection.geometries[at]..collection.geometries[at + 1] + 1]
+}
+
+/// An index that lasts until the next geometry is looked at.
+struct Scratch {
+    room: geometry.IndexRoom
+    /// The geometry it is of.
+    owner: Option<u64>
+}
+
+fn Scratch.new() -> Scratch { Scratch { room: geometry.IndexRoom.new(), owner: .None } }
+
+/// Index `area`, geometry `at` of its collection, unless `scratch` has it already.
+fn Scratch.index(mut scratch: Scratch, area: geometry.Area, at: u64) {
+    if scratch.owner == .Some(at) { return }
+    scratch.room.index(area.points, area.rings, area.polygons)
+    scratch.owner = .Some(at)
+}
+
+/// Whether the offsets can be used, which every other call needs. If so, find the bounds of each geometry,
+/// and index those with at least `edges_min` edges. `spans` is 2 * (geometries + 1) long and its last two
+/// entries are how much of `items` and `boxes` was used. For `items`, points / 8 + ring offsets is always
+/// enough, and for `boxes` twice that.
+@export("geometry_index")
+pub fn index(
+    points: [geometry.Point], rings: [u64], polygons: [u64], geometries: [u64], edges_min: u64
+    mut bounds: [geometry.Box], mut spans: [u64], mut boxes: [geometry.Box], mut items: [u64]
+) -> bool {
+    if !geometry.layout_is_valid(points, rings, polygons, geometries) { return false }
+    assert spans.len() == 2 * geometries.len()
+    assert bounds.len() == geometries.len() - 1
+    let items_end: u64 = 0
+    let boxes_end: u64 = 0
+    spans[0] = 0
+    spans[1] = 0
+    for at in 0..bounds.len() {
+        let own = polygons[geometries[at]..geometries[at + 1] + 1]
+        let edges = geometry.edge_count(rings, own)
+        if edges == 0 || edges < edges_min {
+            bounds[at] = geometry.bounds_of(points, rings, own)
+        } else {
+            let items_start = items_end
+            let boxes_start = boxes_end
+            items_end += geometry.area_index_items(rings, own)
+            boxes_end += geometry.box_tree_size(items_end - items_start)
+            geometry.area_index_build(points, rings, own, mut boxes[boxes_start..boxes_end], mut items[items_start..items_end])
+            // The last box is the root.
+            bounds[at] = boxes[boxes_end - 1]
+        }
+        spans[2 * at + 2] = items_end
+        spans[2 * at + 3] = boxes_end
+    }
+    true
+}
+
+/// The planar area of each geometry, 0 for an empty one.
+@export("geometry_area")
+pub fn area(points: [geometry.Point], rings: [u64], polygons: [u64], geometries: [u64], mut areas: [f64]) {
+    for at in 0..geometries.len() - 1 {
+        let own = polygons[geometries[at]..geometries[at + 1] + 1]
+        areas[at] = geometry.size_of(points, rings, own)
+    }
+}
+
+/// For each i, where `queries[i]` is in geometry `which`: 0 outside, 1 boundary, 2 inside.
+@export("geometry_locate")
+pub fn locate(
+    points: [geometry.Point], rings: [u64], polygons: [u64], geometries: [u64]
+    bounds: [geometry.Box], spans: [u64], boxes: [geometry.Box], items: [u64]
+    which: u64, queries: [geometry.Point], mut locations: [u8]
+) {
+    assert locations.len() == queries.len()
+    let collection = Collection {
+        points: points, rings: rings, polygons: polygons, geometries: geometries
+        bounds: bounds, spans: spans, boxes: boxes, items: items
+    }
+    let area = collection.area(which)
+    let grid = geometry.Grid.new()
+    if queries.len() >= GRID_QUERIES_MIN { grid.fill(area, queries.len() * GRID_CELLS_PER_QUERY) }
+    for i in 0..queries.len() {
+        let location: geometry.Location = if grid.is_empty() { .Boundary } else { grid.location(queries[i]) }
+        // What the grid cannot tell, the exact predicate does.
+        if location == .Boundary { location = geometry.locate(area, queries[i]) }
+        locations[i] = match location { .Outside => 0, .Boundary => 1, .Inside => 2 }
+    }
+}
+
+/// For each i, whether geometry `left[i]` of the first collection has `relation` (0 intersects, 1 covers,
+/// 2 contains) to geometry `right[i]` of the second.
+@export("geometry_relate")
+pub fn relate(
+    a_points: [geometry.Point], a_rings: [u64], a_polygons: [u64], a_geometries: [u64]
+    a_bounds: [geometry.Box], a_spans: [u64], a_boxes: [geometry.Box], a_items: [u64]
+    b_points: [geometry.Point], b_rings: [u64], b_polygons: [u64], b_geometries: [u64]
+    b_bounds: [geometry.Box], b_spans: [u64], b_boxes: [geometry.Box], b_items: [u64]
+    relation: u64, left: [u64], right: [u64], mut answers: [u8]
+) {
+    assert relation <= RELATION_CONTAINS
+    assert left.len() == answers.len()
+    assert right.len() == answers.len()
+    let first = Collection {
+        points: a_points, rings: a_rings, polygons: a_polygons, geometries: a_geometries
+        bounds: a_bounds, spans: a_spans, boxes: a_boxes, items: a_items
+    }
+    let second = Collection {
+        points: b_points, rings: b_rings, polygons: b_polygons, geometries: b_geometries
+        bounds: b_bounds, spans: b_spans, boxes: b_boxes, items: b_items
+    }
+    let a_scratch = Scratch.new()
+    let b_scratch = Scratch.new()
+    let grid = geometry.Grid.new()
+    let covering = relation != RELATION_INTERSECTS
+    // The one place where a single point of b decides.
+    let deciding: geometry.Location = if covering { .Outside } else { .Inside }
+    let start: u64 = 0
+    while start < answers.len() {
+        // Queries of the same geometry in a row share what is made for it.
+        let end = start + 1
+        while end < answers.len() && left[end] == left[start] { end += 1 }
+        let plain_a = first.area(left[start])
+        let is_indexed_here = plain_a.wants_index()
+        let has_grid = false
+        if end - start >= GRID_QUERIES_MIN {
+            if is_indexed_here { a_scratch.index(plain_a, left[start]) }
+            grid.fill(
+                if is_indexed_here { plain_a.with_index(a_scratch.room) } else { plain_a }
+                (end - start) * GRID_CELLS_PER_QUERY
+            )
+            has_grid = !grid.is_empty()
+        }
+        for i in start..end {
+            answers[i] = 0
+            // This also leaves out empty geometries, which have no relation to anything.
+            if !geometry.boxes_meet(plain_a.bounds, b_bounds[right[i]]) { continue }
+            if has_grid {
+                let known = grid.location_of_box(b_bounds[right[i]])
+                if known == .Boundary && grid.has_point(b_points, b_rings, second.polygons_of(right[i]), deciding) { known = deciding }
+                // For covering, the part of b beyond the bounds counts too.
+                if covering && geometry.box_union(plain_a.bounds, b_bounds[right[i]]) != plain_a.bounds { known = .Outside }
+                if known != .Boundary {
+                    answers[i] = if known == .Inside { 1 } else { 0 }
+                    continue
+                }
+            }
+            // Reading a large geometry once to index it is cheaper than reading it for every edge of the other.
+            if is_indexed_here { a_scratch.index(plain_a, left[i]) }
+            let plain_b = second.area(right[i])
+            let index_b = plain_b.wants_index()
+            if index_b { b_scratch.index(plain_b, right[i]) }
+            let a = if is_indexed_here { plain_a.with_index(a_scratch.room) } else { plain_a }
+            let b = if index_b { plain_b.with_index(b_scratch.room) } else { plain_b }
+            let holds = if relation == RELATION_INTERSECTS {
+                geometry.intersects(a, b)
+            } else if relation == RELATION_COVERS {
+                geometry.covers(a, b)
+            } else {
+                geometry.contains(a, b)
+            }
+            answers[i] = if holds { 1 } else { 0 }
+        }
+        start = end
+    }
+}
+
+/// How many boxes a tree over `count` boxes stores.
+@export("geometry_tree_size")
+pub fn tree_size(count: u64) -> u64 { geometry.box_tree_size(count) }
+
+/// Build a tree over `leaves`; its items are their positions.
+@export("geometry_tree_build")
+pub fn tree_build(leaves: [geometry.Box], mut boxes: [geometry.Box], mut items: [u64]) {
+    let positions = [i for i in 0..leaves.len()]
+    geometry.box_tree_build(leaves, positions, mut boxes, mut items)
+}
+
+/// Find the (query, leaf) pairs whose boxes meet, by query, from query `first` on. Answers the first query
+/// that there was no more room for, or `queries.len()`; the pairs of those before it are written, and
+/// `found[0]` is how many. If not even one query was done, `found[0]` is how much room it needs.
+@export("geometry_tree_query")
+pub fn tree_query(
+    boxes: [geometry.Box], items: [u64], queries: [geometry.Box], first: u64
+    mut found_queries: [u64], mut found_items: [u64], mut found: [u64]
+) -> u64 {
+    assert found_queries.len() == found_items.len()
+    let tree = geometry.BoxTree.view_of(boxes, items)
+    let pairs: Vec<u64> = []
+    let room: Vec<u64> = []
+    let count: u64 = 0
+    let block = geometry.QUERY_BLOCK
+    let start = first
+    while start < queries.len() {
+        let end = std.num.min(start + block, queries.len())
+        let added = match tree.pairs_that_meet(queries[start..end], mut pairs, mut room) {
+            .Some(count) => count
+            .None => {
+                block = 1
+                continue
+            }
+        }
+        let free = found_items.len() - count
+        // Without room for all of them, stop before the first query that does not fit.
+        let fits = added <= free
+        let stop = if fits { 0u64 } else { pairs[free] >> 32 }
+        for pair in pairs[0..if fits { added } else { free }] {
+            if !fits && pair >> 32 == stop { break }
+            found_queries[count] = start + (pair >> 32)
+            found_items[count] = items[pair & 0xffff_ffff]
+            count += 1
+        }
+        if !fits {
+            start += stop
+            // Its pairs are only counted if it could not even begin.
+            if start == first { count = pairs_of_first(pairs[0..added]) }
+            break
+        }
+        start = end
+    }
+    found[0] = count
+    start
+}
+
+/// How many pairs the first query of a sorted list has.
+fn pairs_of_first(pairs: [u64]) -> u64 {
+    let count: u64 = 0
+    for pair in pairs { if pair >> 32 == pairs[0] >> 32 { count += 1 } }
+    count
+}
+
+/// The orientation of each triple of points: three in a row for each answer.
+@export("geometry_orientation")
+pub fn orientation(triples: [geometry.Point], mut signs: [i32]) {
+    assert triples.len() == 3 * signs.len()
+    for i in 0..signs.len() {
+        signs[i] = geometry.orientation(triples[3 * i], triples[3 * i + 1], triples[3 * i + 2])
+    }
+}
+
+/// A geometry.Validity for each geometry, 0 for a valid one.
+@export("geometry_validity")
+pub fn validity(points: [geometry.Point], rings: [u64], polygons: [u64], geometries: [u64], mut faults: [u8]) {
+    let room = geometry.IndexRoom.new()
+    for at in 0..geometries.len() - 1 {
+        let fault = geometry.validity(points, rings, polygons[geometries[at]..geometries[at + 1] + 1], mut room)
+        faults[at] = match fault {
+            .Valid => 0
+            .NotFinite => 1
+            .RingNotClosed => 2
+            .RingTooShort => 3
+            .SelfIntersection => 4
+            .RingSelfTouch => 5
+            .HoleOutsideShell => 6
+            .HolesNested => 7
+            .ShellsNested => 8
+            .InteriorDisconnected => 9
+        }
+    }
+}
+
+/// Clip geometry `which[i]` to `rectangles[i]` for each i. The results follow one another in the layout of
+/// the input: `out_geometries` is one longer than `which`, and an empty result has no polygons. Where
+/// `failed[i]` is not 0 the result is empty: 1 if the outline does not close because the geometry is not
+/// valid, 2 if no valid way to round the result was found.
+///
+/// `counts` gets how many points, ring offsets and polygon offsets there are. If any is more than there is
+/// room for, the three arrays are not filled; call again with that much.
+@export("geometry_clip")
+pub fn clip(
+    points: [geometry.Point], rings: [u64], polygons: [u64], geometries: [u64]
+    bounds: [geometry.Box], spans: [u64], boxes: [geometry.Box], items: [u64]
+    which: [u64], rectangles: [geometry.Box]
+    mut out_points: [geometry.Point], mut out_rings: [u64], mut out_polygons: [u64], mut out_geometries: [u64]
+    mut failed: [u8], mut counts: [u64]
+) {
+    assert rectangles.len() == which.len()
+    assert failed.len() == which.len()
+    assert out_geometries.len() == which.len() + 1
+    assert counts.len() == 3
+    let collection = Collection {
+        points: points, rings: rings, polygons: polygons, geometries: geometries
+        bounds: bounds, spans: spans, boxes: boxes, items: items
+    }
+    let scratch = Scratch.new()
+    let clipper = geometry.Clipper.new()
+    let result = geometry.Clipped.new()
+    out_geometries[0] = 0
+    for i in 0..which.len() {
+        let plain = collection.area(which[i])
+        failed[i] = 0
+        if geometry.boxes_meet(plain.bounds, rectangles[i]) {
+            let is_indexed_here = plain.wants_index()
+            if is_indexed_here { scratch.index(plain, which[i]) }
+            let area = if is_indexed_here { plain.with_index(scratch.room) } else { plain }
+            failed[i] = match geometry.clip(area, rectangles[i], mut clipper, mut result) { .Done => 0, .NotClosed => 1, .NotRepresentable => 2 }
+        }
+        out_geometries[i + 1] = result.polygons.len() - 1
+    }
+    counts[0] = result.points.len()
+    counts[1] = result.rings.len()
+    counts[2] = result.polygons.len()
+    if counts[0] > out_points.len() || counts[1] > out_rings.len() || counts[2] > out_polygons.len() { return }
+    let _ = std.slice.copy_from(mut out_points, result.points)
+    let _ = std.slice.copy_from(mut out_rings, result.rings)
+    let _ = std.slice.copy_from(mut out_polygons, result.polygons)
+}

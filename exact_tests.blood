@@ -1,0 +1,51 @@
+namespace geometry
+
+fn pt(x: f64, y: f64) -> Point { Point { x: x, y: y } }
+
+/// All six orders of the points must agree on the sign.
+fn assert_orientation(a: Point, b: Point, c: Point, want: i32) {
+    assert orientation(a, b, c) == want
+    assert orientation(b, c, a) == want
+    assert orientation(c, a, b) == want
+    assert orientation(b, a, c) == -want
+    assert orientation(a, c, b) == -want
+    assert orientation(c, b, a) == -want
+}
+
+test "orientation of plain and collinear points" {
+    assert_orientation(pt(0.0, 0.0), pt(1.0, 0.0), pt(0.0, 1.0), 1)
+    assert_orientation(pt(0.0, 0.0), pt(1.0, 1.0), pt(3.0, 3.0), 0)
+    assert_orientation(pt(1.0, 1.0), pt(1.0, 1.0), pt(3.0, 7.0), 0)
+}
+
+test "orientation one ulp off a line" {
+    let middle: f64 = 12.0
+    let above = std.f64.from_bits(middle.to_bits() + 1)
+    let below = std.f64.from_bits(middle.to_bits() - 1)
+    assert_orientation(pt(0.5, 0.5), pt(24.0, 24.0), pt(12.0, 12.0), 0)
+    assert_orientation(pt(0.5, 0.5), pt(24.0, 24.0), pt(12.0, above), 1)
+    assert_orientation(pt(0.5, 0.5), pt(24.0, 24.0), pt(12.0, below), -1)
+}
+
+test "orientation where products overflow and underflow" {
+    let huge = std.f64.MAX
+    let tiny = std.f64.from_bits(1)
+    assert_orientation(pt(-huge, -huge), pt(huge, huge), pt(0.0, 0.0), 0)
+    assert_orientation(pt(-huge, -huge), pt(huge, huge), pt(0.0, tiny), 1)
+    assert_orientation(pt(-huge, -huge), pt(huge, huge), pt(tiny, 0.0), -1)
+    assert_orientation(pt(0.0, 0.0), pt(tiny, 0.0), pt(0.0, tiny), 1)
+    assert_orientation(pt(0.0, 0.0), pt(tiny, tiny), pt(huge, huge), 0)
+    assert_orientation(pt(tiny, 0.0), pt(huge, huge), pt(0.0, 0.0), 1)
+}
+
+test "segments that cross, touch, overlap and miss" {
+    let a = pt(0.0, 0.0)
+    let b = pt(4.0, 4.0)
+    assert segment_contact(a, b, pt(0.0, 4.0), pt(4.0, 0.0)) == .Cross
+    assert segment_contact(a, b, pt(2.0, 2.0), pt(4.0, 0.0)) == .Touch
+    assert segment_contact(a, b, pt(3.0, 3.0), pt(9.0, 9.0)) == .Touch
+    assert segment_contact(a, b, pt(5.0, 5.0), pt(9.0, 9.0)) == .Apart
+    assert segment_contact(a, b, pt(1.0, 0.0), pt(4.0, 3.0)) == .Apart
+    assert segment_contact(a, b, pt(1.0, 1.0), pt(1.0, 1.0)) == .Touch
+    assert segment_contact(a, b, pt(1.0, 2.0), pt(1.0, 2.0)) == .Apart
+}

@@ -1,0 +1,383 @@
+// Exact predicates between valid polygonal geometries, and between them and points.
+//
+// Every decision is an orientation or a comparison of input coordinates. Where boundaries meet without
+// crossing, they meet at an input point, and there the directions of the edges decide.
+namespace geometry
+
+@derive(Copy, Eq, Show)
+pub enum Location { Outside, Boundary, Inside }
+
+/// Where `p` is relative to the closed `area`.
+pub fn locate(area: Area, p: Point) -> Location {
+    let bounds = area.bounds
+    if !(p.x >= bounds.min_x && p.x <= bounds.max_x && p.y >= bounds.min_y && p.y <= bounds.max_y) { return .Outside }
+    // Count the edges that a ray from p to the right crosses.
+    let inside = false
+    if area.tree.items.len() == 0 {
+        let cursor = area.cursor(BOX_ALL)
+        while area.next(mut cursor) is .Some(run) {
+            if run_crosses_ray(area, run.start, run.end, p, mut inside) { return .Boundary }
+        }
+        return if inside { .Inside } else { .Outside }
+    }
+    let ray = Box { min_x: p.x, min_y: p.y, max_x: std.f64.INFINITY, max_y: p.y }
+    let tree = area.tree
+    let level = tree.level_count - 1
+    let parent: u64 = 0
+    let pending: [u64; 12] = [0; 12]
+    pending[level] = 1
+    while true {
+        let at_level = pending[level]
+        if at_level == 0 {
+            level += 1
+            if level >= tree.level_count { break }
+            parent /= FANOUT
+            continue
+        }
+        pending[level] = at_level & (at_level - 1)
+        let node = parent * FANOUT + at_level.trailing_zeros()
+        if tree.boxes[tree.level_starts[level] + node].min_x > p.x {
+            // All of it is right of p, so only the heights of its ends matter.
+            let last = std.num.min((node + 1) << (3 * level), tree.items.len()) - 1
+            if area.crosses_level_odd(node << (3 * level), last, p.y) { inside = !inside }
+        } else if level == 0 {
+            let run = area.run(node)
+            if run_crosses_ray(area, run.start, run.end, p, mut inside) { return .Boundary }
+        } else {
+            level -= 1
+            parent = node
+            pending[level] = tree.children_that_meet(ray, level, node)
+        }
+    }
+    if inside { .Inside } else { .Outside }
+}
+
+/// Turn `inside` over for each edge of a run that crosses the ray from p to the right, or answer true as
+/// soon as p is on one.
+@inline
+priv fn run_crosses_ray(area: Area, start: u64, end: u64, p: Point, mut inside: bool) -> bool {
+    let above = area.points[start].y > p.y
+    for i in start..end {
+        let next_above = area.points[i + 1].y > p.y
+        if above != next_above {
+            match ray_crossing(area.points[i], area.points[i + 1], p) {
+                .Boundary => { return true }
+                .Inside => { inside = !inside }
+                .Outside => {}
+            }
+        } else if !above && touches_level(area.points[i], area.points[i + 1], p) {
+            return true
+        }
+        above = next_above
+    }
+    false
+}
+
+/// For an edge with one end above p and one not: `Inside` if it crosses the ray from p to the right,
+/// `Boundary` if p is on it.
+@inline
+priv fn ray_crossing(a: Point, b: Point, p: Point) -> Location {
+    if a.x < p.x && b.x < p.x { return .Outside }
+    if a.x > p.x && b.x > p.x { return .Inside }
+    let side = orientation(a, b, p)
+    if side == 0 { return .Boundary }
+    if (side > 0) == (b.y > p.y) { .Inside } else { .Outside }
+}
+
+/// For an edge with no end above p: whether p is on it.
+@inline
+priv fn touches_level(a: Point, b: Point, p: Point) -> bool {
+    if a.y == p.y && b.y == p.y { return lesser(a.x, b.x) <= p.x && p.x <= greater(a.x, b.x) }
+    a == p || b == p
+}
+
+/// What a step from a boundary point leads into.
+@derive(Copy, Eq)
+priv enum Step {
+    Outside
+    Inside
+    /// Along the boundary, with the interior on this side of the step.
+    AlongInteriorLeft
+    AlongInteriorRight
+}
+
+/// What a small step from `p`, on the boundary of `area`, towards `q` leads into.
+priv fn step_from(area: Area, p: Point, q: Point) -> Step {
+    // The first boundary edge counterclockwise of the step decides.
+    let nearest = q
+    let nearest_left = false
+    let found = false
+    let here = Box { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    let cursor = area.cursor(here)
+    while area.next(mut cursor) is .Some(run) {
+        for i in run.start..run.end {
+            let a = area.points[i]
+            let b = area.points[i + 1]
+            if a == b || !on_segment(p, a, b) { continue }
+            let interior_left = area.interior_is_left(run)
+            for backward in [false, true] {
+                let target = if backward { a } else { b }
+                if target == p { continue }
+                // Seen from p, an edge walked backward has its sides swapped.
+                let target_left = interior_left != backward
+                if same_direction(p, q, target) { return if target_left { .AlongInteriorLeft } else { .AlongInteriorRight } }
+                if !found || turns_before(p, q, target, nearest) {
+                    nearest = target
+                    nearest_left = target_left
+                    found = true
+                }
+            }
+        }
+    }
+    // Only a ring that is a single point, which is not valid, has no edge to find. Nothing is inside it.
+    if !found || nearest_left { .Outside } else { .Inside }
+}
+
+/// Whether `a` and `b`, both different from p, are in the same direction from it.
+priv fn same_direction(p: Point, a: Point, b: Point) -> bool {
+    if orientation(p, a, b) != 0 { return false };
+    (a.x > p.x) == (b.x > p.x) && (a.x < p.x) == (b.x < p.x) && (a.y > p.y) == (b.y > p.y) && (a.y < p.y) == (b.y < p.y)
+}
+
+/// Whether, turning counterclockwise about `p` from the direction of `from`, `a` comes before `b`.
+/// Neither may be in the direction of `from` itself.
+priv fn turns_before(p: Point, from: Point, a: Point, b: Point) -> bool {
+    let a_side = orientation(p, from, a)
+    let b_side = orientation(p, from, b)
+    // Left of the line comes first, then straight back, then right.
+    if a_side != b_side { return a_side > b_side }
+    orientation(p, a, b) > 0
+}
+
+/// Whether two closed areas share a point. An empty one meets nothing.
+pub fn intersects(a: Area, b: Area) -> bool {
+    // The many edges are the ones to search.
+    if a.tree.items.len() < b.tree.items.len() { intersects_ordered(b, a) } else { intersects_ordered(a, b) }
+}
+
+priv fn intersects_ordered(a: Area, b: Area) -> bool {
+    if a.is_empty() || b.is_empty() || !boxes_meet(a.bounds, b.bounds) { return false }
+    if locate(a, shell_point(b, 1)) != .Outside { return true }
+    if boundary_decides(a, b, box_common(a.bounds, b.bounds), false) { return true }
+    // The boundaries are apart, so each polygon of b is in a as a whole or not at all.
+    for polygon in 2..b.polygons.len() {
+        if locate(a, shell_point(b, polygon)) != .Outside { return true }
+    }
+    false
+}
+
+/// Whether the boundary of `a` shows, somewhere in the box `common`, that the areas meet or, if `covering`,
+/// that `a` does not cover `b`. That is so where it is in `b`, for covering in the interior of `b`.
+priv fn boundary_decides(a: Area, b: Area, common: Box, covering: bool) -> bool {
+    let number: u64 = 0
+    if a.tree.items.len() == 0 {
+        let cursor = a.cursor(common)
+        while a.next(mut cursor) is .Some(run) {
+            number += 1
+            if run_decides(a, run, b, common, number, covering) { return true }
+        }
+        return false
+    }
+    let tree = a.tree
+    let is_outline = b.tree.items.len() == 0
+    let level = tree.level_count - 1
+    let parent: u64 = 0
+    let pending: [u64; 12] = [0; 12]
+    pending[level] = 1
+    while true {
+        let at_level = pending[level]
+        if at_level == 0 {
+            level += 1
+            if level >= tree.level_count { return false }
+            parent /= FANOUT
+            continue
+        }
+        pending[level] = at_level & (at_level - 1)
+        let node = parent * FANOUT + at_level.trailing_zeros()
+        let bounds = tree.boxes[tree.level_starts[level] + node]
+        // A box that no edge of b meets is in b or not as a whole, and so is the boundary in it.
+        if is_outline && box_union(bounds, common) != bounds && !edges_meet_box(b, bounds) {
+            if locate(b, Point { x: bounds.min_x, y: bounds.min_y }) == .Inside { return true }
+            continue
+        }
+        if level == 0 {
+            number += 1
+            if run_decides(a, a.run(node), b, common, number, covering) { return true }
+            // Looking for a point of b in a is cheaper than comparing many edges, and often enough.
+            if number == 2 && samples_have(a, b, .Outside, covering) { return true }
+        } else {
+            level -= 1
+            parent = node
+            pending[level] = tree.children_that_meet(common, level, node)
+        }
+    }
+    false
+}
+
+/// Whether an edge of `area` may meet a box. If not, the answer is certain.
+priv fn edges_meet_box(area: Area, bounds: Box) -> bool {
+    let (ring_first, ring_end) = area.ring_range()
+    for ring in ring_first..ring_end {
+        for i in area.rings[ring]..area.rings[ring + 1] - 1 {
+            let p = area.points[i]
+            let q = area.points[i + 1]
+            if !boxes_meet(box_of_segment(p, q), bounds) { continue }
+            // Of the corners, these two are farthest to the left and to the right of the edge.
+            let rises = q.y > p.y
+            let runs_right = q.x > p.x
+            let left = Point { x: if rises { bounds.min_x } else { bounds.max_x }, y: if runs_right { bounds.max_y } else { bounds.min_y } }
+            let right = Point { x: if rises { bounds.max_x } else { bounds.min_x }, y: if runs_right { bounds.min_y } else { bounds.max_y } }
+            if orientation(p, q, left) >= 0 && orientation(p, q, right) <= 0 { return true }
+        }
+    }
+    false
+}
+
+/// The part of `boundary_decides` for one run of `a`, the number-th to be looked at.
+@inline
+priv fn run_decides(a: Area, run: Run, b: Area, common: Box, number: u64, covering: bool) -> bool {
+    // A ring that does not meet the boundary of b is in b as a whole or not at all, so one point of each has
+    // to be looked at. The others only end the search early, and get ever more seldom.
+    if a.is_ring_start(run) || number & (number - 1) == 0 {
+        let location = locate(b, a.points[run.start])
+        if location == .Inside || (!covering && location == .Boundary) { return true }
+    }
+    let near = box_common(common, run.bounds)
+    let cursor = b.cursor(near)
+    while b.next(mut cursor) is .Some(other) {
+        let both = box_common(near, other.bounds)
+        if if covering { run_enters(a, run, b, other, both) } else { runs_meet(a, run, b, other, both) } { return true }
+    }
+    false
+}
+
+const SAMPLES: u64 = 8
+
+/// Whether any of a few points of the first shell of `b` is in `a` where `location` says; or, if not
+/// `equal`, anywhere else.
+priv fn samples_have(a: Area, b: Area, location: Location, equal: bool) -> bool {
+    let start = b.rings[b.polygons[0]]
+    let end = b.rings[b.polygons[0] + 1] - 1
+    let step = (end - start + SAMPLES - 1) / SAMPLES
+    if step == 0 { return false }
+    // The first point has been looked at.
+    let at = start + step
+    while at < end {
+        if (locate(a, b.points[at]) == location) == equal { return true }
+        at += step
+    }
+    false
+}
+
+/// Whether an edge of one run meets an edge of another. They can only meet in the box `near`.
+priv fn runs_meet(area: Area, run: Run, other_area: Area, other: Run, near: Box) -> bool {
+    let edges = area.edges_near(run, near)
+    if edges == 0 { return false }
+    let other_edges = other_area.edges_near(other, near)
+    while edges != 0 {
+        let i = run.start + edges.trailing_zeros()
+        edges = edges & (edges - 1)
+        let p = area.points[i]
+        let q = area.points[i + 1]
+        let rest = other_edges
+        while rest != 0 {
+            let j = other.start + rest.trailing_zeros()
+            rest = rest & (rest - 1)
+            if segment_contact(p, q, other_area.points[j], other_area.points[j + 1]) != .Apart { return true }
+        }
+    }
+    false
+}
+
+@inline
+pub fn box_common(a: Box, b: Box) -> Box {
+    Box {
+        min_x: greater(a.min_x, b.min_x), min_y: greater(a.min_y, b.min_y)
+        max_x: lesser(a.max_x, b.max_x), max_y: lesser(a.max_y, b.max_y)
+    }
+}
+
+/// The first point of the shell of polygon number `polygon`, counted from 1.
+@inline
+priv fn shell_point(area: Area, polygon: u64) -> Point { area.points[area.rings[area.polygons[polygon - 1]]] }
+
+/// Whether every point of `b` is in the closed `a`. False if either is empty.
+///
+/// It holds exactly when no boundary of `a` enters the interior of `b`, and the interior of each polygon
+/// of `b` is then in `a` as a whole.
+pub fn covers(a: Area, b: Area) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    if box_union(a.bounds, b.bounds) != a.bounds { return false }
+    let first = locate(a, shell_point(b, 1))
+    if first == .Outside { return false }
+    if boundary_decides(a, b, b.bounds, true) { return false }
+    let unknown: u64 = if first == .Inside { 2 } else { 1 }
+    for polygon in unknown..b.polygons.len() {
+        if !polygon_is_in(a, b, polygon) { return false }
+    }
+    true
+}
+
+/// Shapely's `contains` also asks that the interiors meet, which two areas do whenever one covers the
+/// other. A point is contained if `locate` says `Inside`, and covered unless it says `Outside`.
+pub fn contains(a: Area, b: Area) -> bool { covers(a, b) }
+
+/// Whether an edge of `run` enters the interior of `area` where it meets an edge of the area's run `other`.
+/// They can only meet in the box `near`.
+priv fn run_enters(run_area: Area, run: Run, area: Area, other: Run, near: Box) -> bool {
+    let edges = run_area.edges_near(run, near)
+    if edges == 0 { return false }
+    let other_edges = area.edges_near(other, near)
+    while edges != 0 {
+        let i = run.start + edges.trailing_zeros()
+        edges = edges & (edges - 1)
+        let p = run_area.points[i]
+        let q = run_area.points[i + 1]
+        if p == q { continue }
+        let rest = other_edges
+        while rest != 0 {
+            let j = other.start + rest.trailing_zeros()
+            rest = rest & (rest - 1)
+            let a = area.points[j]
+            let b = area.points[j + 1]
+            match segment_contact(p, q, a, b) {
+                .Apart => {}
+                .Cross => { return true }
+                .Touch => { if edge_enters(area, p, q, a, b) { return true } }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the edge pq enters the interior of `area` where it touches the boundary edge ab.
+priv fn edge_enters(area: Area, p: Point, q: Point, a: Point, b: Point) -> bool {
+    if on_segment(p, a, b) && step_from(area, p, q) == .Inside { return true }
+    if on_segment(q, a, b) && step_from(area, q, p) == .Inside { return true }
+    // Each edge ends where the next one starts, so looking at one end is enough.
+    if a == p || a == q || !on_segment(a, p, q) { return false }
+    step_from(area, a, p) == .Inside || step_from(area, a, q) == .Inside
+}
+
+/// Whether polygon number `polygon` of `b` is in `a`, when no boundary of `a` enters its interior.
+priv fn polygon_is_in(a: Area, b: Area, polygon: u64) -> bool {
+    let shell = b.polygons[polygon - 1]
+    let start = b.rings[shell]
+    let end = b.rings[shell + 1] - 1
+    let p = b.points[start]
+    match locate(a, p) {
+        .Outside => false
+        .Inside => true
+        .Boundary => {
+            // Step along the shell, just to its inner side.
+            let q = b.points[ring_next(b.points, start, end, start)]
+            let left = ring_is_ccw(b.points, start, end)
+            match step_from(a, p, q) {
+                .Outside => false
+                .Inside => true
+                .AlongInteriorLeft => left
+                .AlongInteriorRight => !left
+            }
+        }
+    }
+}

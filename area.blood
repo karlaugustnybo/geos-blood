@@ -1,0 +1,444 @@
+// Polygons and multipolygons in flat arrays, laid out as shapely.to_ragged_array gives them.
+//
+//   ring r      is points[rings[r]..rings[r + 1]], closed: its last point repeats its first
+//   polygon p   is rings polygons[p]..polygons[p + 1], the shell first and then its holes
+//   geometry g  is polygons geometries[g]..geometries[g + 1]; none is an empty geometry
+//
+// Ring direction does not matter.
+namespace geometry
+
+/// One geometry of a collection: a view, cheap to copy.
+@derive(Copy)
+pub struct Area {
+    pub points: [Point]
+    pub rings: [u64]
+    /// This geometry's own offsets, one more than it has polygons.
+    pub polygons: [u64]
+    pub bounds: Box
+    /// Runs of its edges, or an empty tree if it has none; then queries read every edge.
+    tree: BoxTree
+}
+
+/// Edges in a run: neighbours along a ring, so that their box is small. At most 64 (see `edges_near`).
+const RUN_EDGES: u64 = 8
+/// With fewer edges than this, reading them all is as fast as an index.
+pub const INDEXED_EDGES_MIN: u64 = 65
+/// So few rings cannot make a bad tree in any order.
+const RINGS_UNSORTED_MAX: u64 = 4
+/// A run is packed as its ring (30 bits), whether that is a shell, whether its interior is on the
+/// left (1 bit each), and its first point (32 bits).
+const POINTS_MAX: u64 = 4_294_967_295
+const RINGS_MAX: u64 = 1_073_741_823
+
+/// Check offsets that come from outside: in order, in range, every ring with a point and every polygon
+/// with a ring. The rest of this library relies on it.
+pub fn layout_is_valid(points: [Point], rings: [u64], polygons: [u64], geometries: [u64]) -> bool {
+    if points.len() > POINTS_MAX || rings.len() > RINGS_MAX { return false }
+    if !offsets_are_valid(rings, points.len(), 1) { return false }
+    if !offsets_are_valid(polygons, rings.len() - 1, 1) { return false }
+    offsets_are_valid(geometries, polygons.len() - 1, 0)
+}
+
+priv fn offsets_are_valid(offsets: [u64], end: u64, step_min: u64) -> bool {
+    if offsets.len() == 0 { return false }
+    for i in 1..offsets.len() {
+        if offsets[i] < offsets[i - 1] || offsets[i] - offsets[i - 1] < step_min { return false }
+    }
+    offsets[offsets.len() - 1] <= end
+}
+
+/// View one geometry. `polygons` is its slice of the collection's offsets and `bounds` its bounds; `boxes`
+/// and `items` are the index that `area_index_build` wrote for it, or both empty for none.
+@inline
+pub fn Area.new(points: [Point], rings: [u64], polygons: [u64], bounds: Box, boxes: [Box], items: [u64]) -> Area {
+    Area { points: points, rings: rings, polygons: polygons, bounds: bounds, tree: BoxTree.view_of(boxes, items) }
+}
+
+/// The bounds of a geometry, given by its slice of the collection's offsets.
+pub fn bounds_of(points: [Point], rings: [u64], polygons: [u64]) -> Box {
+    let bounds = BOX_EMPTY
+    for polygon in 1..polygons.len() {
+        // Holes are inside their shell.
+        let shell = polygons[polygon - 1]
+        bounds = box_union(bounds, box_of_points(points, rings[shell], rings[shell + 1] - 1))
+    }
+    bounds
+}
+
+/// Whether this geometry has no index and is large enough to gain from one.
+pub fn Area.wants_index(area: Area) -> bool {
+    area.tree.items.len() == 0 && edge_count(area.rings, area.polygons) >= INDEXED_EDGES_MIN
+}
+
+/// How many edges a geometry has, given by its slice of the collection's offsets.
+pub fn edge_count(rings: [u64], polygons: [u64]) -> u64 {
+    let ring_first = polygons[0]
+    let ring_end = polygons[polygons.len() - 1]
+    rings[ring_end] - rings[ring_first] - (ring_end - ring_first)
+}
+
+pub fn Area.is_empty(area: Area) -> bool { area.polygons.len() < 2 }
+
+/// The rings of a geometry stand together: first..end.
+@inline
+pub fn Area.ring_range(area: Area) -> (u64, u64) {
+    if area.is_empty() { return (0, 0) };
+    (area.polygons[0], area.polygons[area.polygons.len() - 1])
+}
+
+/// How many runs an index of this geometry has.
+pub fn area_index_items(rings: [u64], polygons: [u64]) -> u64 {
+    let ring_first = polygons[0]
+    let ring_end = polygons[polygons.len() - 1]
+    let count: u64 = 0
+    for ring in ring_first..ring_end {
+        let edges = rings[ring + 1] - rings[ring] - 1
+        count += (edges + RUN_EDGES - 1) / RUN_EDGES
+    }
+    count
+}
+
+/// Write an index of a geometry, given by its slice of the collection's offsets; `items` is
+/// `area_index_items` long and `boxes` is `box_tree_size` of that. The runs of a ring stay in order, so a
+/// stretch of leaves is a stretch of boundary, and there is nothing to sort but the rings.
+pub fn area_index_build(points: [Point], rings: [u64], polygons: [u64], mut boxes: [Box], mut items: [u64]) {
+    let ring_first = polygons[0]
+    let ring_end = polygons[polygons.len() - 1]
+    let at: u64 = 0
+    if ring_end - ring_first <= RINGS_UNSORTED_MAX {
+        for polygon in 1..polygons.len() {
+            for ring in polygons[polygon - 1]..polygons[polygon] {
+                at = index_ring(points, rings, ring, ring == polygons[polygon - 1], mut boxes, mut items, at)
+            }
+        }
+    } else {
+        let is_shell = Vec.filled<bool>(ring_end - ring_first, false)
+        for polygon in 1..polygons.len() { is_shell[polygons[polygon - 1] - ring_first] = true }
+        for number in rings_in_order(points, rings[ring_first..ring_end + 1]) {
+            at = index_ring(points, rings, ring_first + number, is_shell[number], mut boxes, mut items, at)
+        }
+    }
+    box_tree_fill(items.len(), mut boxes)
+}
+
+/// Write the runs of one ring from `leaf_first` on, and answer where the next ring starts.
+priv fn index_ring(
+    points: [Point], rings: [u64], ring: u64, is_shell: bool, mut boxes: [Box], mut items: [u64], leaf_first: u64
+) -> u64 {
+    let start = rings[ring]
+    let end = rings[ring + 1] - 1
+    let at = leaf_first
+    while start + RUN_EDGES <= end {
+        boxes[at] = box_of_full_run(points[start..start + RUN_EDGES + 1])
+        items[at] = start
+        start += RUN_EDGES
+        at += 1
+    }
+    if start < end {
+        boxes[at] = box_of_points(points, start, end)
+        items[at] = start
+        at += 1
+    }
+    let corner = ring_corner(points, rings[ring], end, boxes[leaf_first..at])
+    let left = corner_is_ccw(points, rings[ring], end, corner) == is_shell
+    let flags = ((ring << 2) | (if is_shell { 2 } else { 0 }) | (if left { 1 } else { 0 })) << 32
+    for leaf in leaf_first..at { items[leaf] = items[leaf] | flags }
+    at
+}
+
+/// An index that owns its arrays, to be used again for one geometry after another.
+pub struct IndexRoom {
+    pub boxes: Vec<Box>
+    pub items: Vec<u64>
+}
+
+pub fn IndexRoom.new() -> IndexRoom { IndexRoom { boxes: [], items: [] } }
+
+/// Index a geometry, given by its slice of the collection's offsets, in place of what was here.
+pub fn IndexRoom.index(mut room: IndexRoom, points: [Point], rings: [u64], polygons: [u64]) {
+    let count = area_index_items(rings, polygons)
+    let size = box_tree_size(count)
+    room.boxes.truncate(size)
+    room.items.truncate(count)
+    room.boxes.reserve(size - room.boxes.len())
+    room.items.reserve(count - room.items.len())
+    while room.boxes.len() < size { room.boxes.push(BOX_EMPTY) }
+    while room.items.len() < count { room.items.push(0) }
+    area_index_build(points, rings, polygons, mut room.boxes, mut room.items)
+}
+
+/// The same geometry with the index that `room` holds, which must be of it.
+@inline
+pub fn Area.with_index(area: Area, room: IndexRoom) -> Area {
+    Area { points: area.points, rings: area.rings, polygons: area.polygons, bounds: area.bounds, tree: BoxTree.view_of(room.boxes, room.items) }
+}
+
+/// Numbers of the rings, so that those near each other in the plane come near each other. `offsets` has the
+/// start of each and then the end.
+priv fn rings_in_order(points: [Point], offsets: [u64]) -> Vec<u64> {
+    let count = offsets.len() - 1
+    if count <= RINGS_UNSORTED_MAX { return [i for i in 0..count] }
+    hilbert_order([box_of_points(points, offsets[ring], offsets[ring + 1] - 1) for ring in 0..count])
+}
+
+/// The box of a whole run: its edges have one point more than there are edges.
+@inline
+priv fn box_of_full_run(part: [Point]) -> Box {
+    let a = std.simd.f64x4.from_array([part[0].x, part[0].y, part[1].x, part[1].y])
+    let b = std.simd.f64x4.from_array([part[2].x, part[2].y, part[3].x, part[3].y])
+    let c = std.simd.f64x4.from_array([part[4].x, part[4].y, part[5].x, part[5].y])
+    let d = std.simd.f64x4.from_array([part[6].x, part[6].y, part[7].x, part[7].y])
+    let e = std.simd.f64x4.from_array([part[8].x, part[8].y, part[8].x, part[8].y])
+    let low = std.simd.f64x4.min(std.simd.f64x4.min(std.simd.f64x4.min(a, b), std.simd.f64x4.min(c, d)), e).to_array()
+    let high = std.simd.f64x4.max(std.simd.f64x4.max(std.simd.f64x4.max(a, b), std.simd.f64x4.max(c, d)), e).to_array()
+    Box {
+        min_x: lesser(low[0], low[2]), min_y: lesser(low[1], low[3])
+        max_x: greater(high[0], high[2]), max_y: greater(high[1], high[3])
+    }
+}
+
+/// The lowest of the leftmost points of ring points[start..=end], given the boxes of its runs.
+priv fn ring_corner(points: [Point], start: u64, end: u64, run_boxes: [Box]) -> u64 {
+    // The runs that reach farthest left are first, last and perhaps some between them.
+    let min_x = std.f64.INFINITY
+    let first: u64 = 0
+    let last: u64 = 0
+    for run in 0..run_boxes.len() {
+        if run_boxes[run].min_x > min_x { continue }
+        if run_boxes[run].min_x < min_x { first = run }
+        min_x = run_boxes[run].min_x
+        last = run
+    }
+    let corner = start
+    // The last point is the first one again.
+    for i in start + first * RUN_EDGES..std.num.min(start + (last + 1) * RUN_EDGES + 1, end) {
+        if is_lower_left(points[i], points[corner]) { corner = i }
+    }
+    corner
+}
+
+/// At most 64 consecutive edges of one ring: edge i joins points i and i + 1, for i in start..end.
+@derive(Copy)
+pub struct Run {
+    pub ring: u64
+    pub start: u64
+    pub end: u64
+    pub is_shell: bool
+    /// The box of the run, or everything if there is no index.
+    pub bounds: Box
+    interior: Interior
+}
+
+/// The side of a ring that its polygon is on, looking along the ring.
+@derive(Copy, Eq)
+priv enum Interior { Left, Right, Unknown }
+
+/// Whether this run starts its ring. Each ring has one such run.
+pub fn Area.is_ring_start(area: Area, run: Run) -> bool { area.rings[run.ring] == run.start }
+
+/// Whether the polygon is on the left of the run's edges.
+pub fn Area.interior_is_left(area: Area, run: Run) -> bool {
+    match run.interior {
+        .Left => true
+        .Right => false
+        .Unknown => ring_is_ccw(area.points, area.rings[run.ring], area.rings[run.ring + 1] - 1) == run.is_shell
+    }
+}
+
+/// A walk over the runs whose boxes meet a query box. Without an index it answers every edge.
+@derive(Copy)
+pub struct RunCursor {
+    tree: BoxCursor
+    polygon: u64
+    ring: u64
+    /// How many edges of the ring have been answered.
+    edges: u64
+}
+
+@inline
+pub fn Area.cursor(area: Area, query: Box) -> RunCursor {
+    RunCursor { tree: area.tree.cursor(query), polygon: 1, ring: if area.is_empty() { 0 } else { area.polygons[0] }, edges: 0 }
+}
+
+@inline
+pub fn Area.next(area: Area, mut cursor: RunCursor) -> Option<Run> {
+    if area.tree.items.len() == 0 { return area.next_unindexed(mut cursor) }
+    let leaf = area.tree.next(mut cursor.tree)
+    if leaf == area.tree.items.len() { return .None };
+    .Some(area.run(leaf))
+}
+
+/// Run number `leaf` of an area with an index.
+@inline
+pub fn Area.run(area: Area, leaf: u64) -> Run {
+    let item = area.tree.items[leaf]
+    let start = item & 0xffff_ffff
+    let ring = item >> 34
+    Run {
+        ring: ring, start: start, end: std.num.min(start + RUN_EDGES, area.rings[ring + 1] - 1)
+        is_shell: (item >> 33) & 1 == 1, bounds: area.tree.boxes[leaf]
+        interior: if (item >> 32) & 1 == 1 { .Left } else { .Right }
+    }
+}
+
+priv fn Area.next_unindexed(area: Area, mut cursor: RunCursor) -> Option<Run> {
+    if cursor.polygon >= area.polygons.len() { return .None }
+    let ring = cursor.ring
+    let start = area.rings[ring] + cursor.edges
+    let ring_end = area.rings[ring + 1] - 1
+    let end = std.num.min(start + 64, ring_end)
+    let is_shell = ring == area.polygons[cursor.polygon - 1]
+    if end < ring_end {
+        cursor.edges += 64
+    } else {
+        cursor.edges = 0
+        cursor.ring = ring + 1
+        if cursor.ring == area.polygons[cursor.polygon] { cursor.polygon += 1 }
+    };
+    .Some(Run { ring: ring, start: start, end: end, is_shell: is_shell, bounds: BOX_ALL, interior: .Unknown })
+}
+
+/// One bit for each edge of the run, the first one lowest, that is not wholly on one side of `near`.
+@inline
+pub fn Area.edges_near(area: Area, run: Run, near: Box) -> u64 {
+    let part = area.points[run.start..run.end + 1]
+    if part.len() == RUN_EDGES + 1 { return eight_near(part, near) }
+    let before = sides_outside(part[0], near)
+    let found: u64 = 0
+    for i in 1..part.len() {
+        let here = sides_outside(part[i], near)
+        found = found | ((if before & here == 0 { 1u64 } else { 0u64 }) << (i - 1))
+        before = here
+    }
+    found
+}
+
+/// `edges_near` for the eight edges that join nine points.
+@inline(always)
+priv fn eight_near(nine: [Point], near: Box) -> u64 {
+    let low = std.simd.f64x4.from_array([near.min_x, near.min_y, near.min_x, near.min_y])
+    let high = std.simd.f64x4.from_array([near.max_x, near.max_y, near.max_x, near.max_y])
+    let last = nine[8]
+    // Two bits for each point, for its x and its y.
+    let above = (if last.x >= near.min_x { 1u64 << 16 } else { 0 }) | (if last.y >= near.min_y { 1u64 << 17 } else { 0 })
+    let below = (if last.x <= near.max_x { 1u64 << 16 } else { 0 }) | (if last.y <= near.max_y { 1u64 << 17 } else { 0 })
+    for pair in 0u64..4 {
+        let p = nine[2 * pair]
+        let q = nine[2 * pair + 1]
+        let four = std.simd.f64x4.from_array([p.x, p.y, q.x, q.y])
+        above = above | ((four >= low).bitmask().to_u64() << (4 * pair))
+        below = below | ((four <= high).bitmask().to_u64() << (4 * pair))
+    }
+    // An edge reaches past a side unless both its ends are beyond it.
+    let reaches = (above | (above >> 2)) & (below | (below >> 2))
+    let pairs = reaches & (reaches >> 1) & 0x5555
+    // Close the gaps between the bits.
+    let nibbles = (pairs | (pairs >> 1)) & 0x3333
+    let bytes = (nibbles | (nibbles >> 2)) & 0x0f0f;
+    (bytes | (bytes >> 4)) & 0xff
+}
+
+/// One bit for each side of the box that `p` is beyond (Cohen and Sutherland's outcode).
+@inline(always)
+priv fn sides_outside(p: Point, bounds: Box) -> u64 {
+    let x_sides = (if p.x < bounds.min_x { 1u64 } else { 0u64 }) | (if p.x > bounds.max_x { 2u64 } else { 0u64 })
+    let y_sides = (if p.y < bounds.min_y { 4u64 } else { 0u64 }) | (if p.y > bounds.max_y { 8u64 } else { 0u64 })
+    x_sides | y_sides
+}
+
+/// Whether a level just above `y` crosses the boundary in runs first..=last an odd number of times.
+@inline
+pub fn Area.crosses_level_odd(area: Area, first: u64, last: u64, y: f64) -> bool {
+    let start = area.tree.items[first]
+    let end = area.run(last)
+    let odd = (area.points[start & 0xffff_ffff].y > y) != (area.points[end.end].y > y)
+    if start >> 34 == end.ring { return odd }
+    // The first ring goes on to its own start and the last comes from its own; whole rings cancel.
+    odd != ((area.points[area.rings[start >> 34]].y > y) != (area.points[area.rings[end.ring]].y > y))
+}
+
+/// The planar area: shells less their holes. Rounded, with an error of a few ulps of the sum of the
+/// magnitudes of its terms, and the same on every machine. Infinite or NaN once a ring's extent passes 1e154.
+pub fn size_of(points: [Point], rings: [u64], polygons: [u64]) -> f64 {
+    let total: f64 = 0.0
+    for polygon in 1..polygons.len() {
+        let shell = polygons[polygon - 1]
+        for ring in shell..polygons[polygon] {
+            let size = ring_area(points[rings[ring]..rings[ring + 1]]).abs()
+            total += if ring == shell { size } else { -size }
+        }
+    }
+    total
+}
+
+/// The signed area of a closed ring, positive if it is counterclockwise.
+pub fn ring_area(ring: [Point]) -> f64 {
+    let end = ring.len() - 1
+    let origin = ring[0].x
+    let origins = std.simd.f64x4.splat(origin)
+    // Eight sums side by side, so that no addition waits for the one before.
+    let sums = std.simd.f64x4.splat(0.0)
+    let other_sums = sums
+    let i: u64 = 1
+    while i + 8 <= end {
+        let part = ring[i - 1..i + 9]
+        sums = sums + four_terms(part[0..6], origins)
+        other_sums = other_sums + four_terms(part[4..10], origins)
+        i += 8
+    }
+    let four = (sums + other_sums).to_array()
+    let twice = (four[0] + four[1]) + (four[2] + four[3])
+    while i < end {
+        twice += (ring[i].x - origin) * (ring[i + 1].y - ring[i - 1].y)
+        i += 1
+    }
+    twice * 0.5
+}
+
+/// Twice what each of the middle four of six points adds to the area.
+@inline(always)
+priv fn four_terms(six: [Point], origins: simd<f64, 4>) -> simd<f64, 4> {
+    let x = std.simd.f64x4.from_array([six[1].x, six[2].x, six[3].x, six[4].x])
+    let before = std.simd.f64x4.from_array([six[0].y, six[1].y, six[2].y, six[3].y])
+    let after = std.simd.f64x4.from_array([six[2].y, six[3].y, six[4].y, six[5].y]);
+    (x - origins) * (after - before)
+}
+
+/// Whether the ring points[start..=end] runs counterclockwise. Exact for a ring that does not cross
+/// itself. A ring without area answers false.
+pub fn ring_is_ccw(points: [Point], start: u64, end: u64) -> bool {
+    let corner = start
+    for i in start..end { if is_lower_left(points[i], points[corner]) { corner = i } }
+    corner_is_ccw(points, start, end, corner)
+}
+
+@inline
+priv fn is_lower_left(p: Point, best: Point) -> bool { p.x < best.x || (p.x == best.x && p.y < best.y) }
+
+/// The turn at the lowest of its leftmost points is the way that a ring runs as a whole.
+priv fn corner_is_ccw(points: [Point], start: u64, end: u64, corner: u64) -> bool {
+    let before = ring_previous(points, start, end, corner)
+    let after = ring_next(points, start, end, corner)
+    orientation(points[before], points[corner], points[after]) > 0
+}
+
+/// The nearest point before `at` in ring points[start..=end] that differs from it; `at` if all are equal.
+pub fn ring_previous(points: [Point], start: u64, end: u64, at: u64) -> u64 {
+    let other = at
+    for _ in start..end {
+        other = if other == start { end - 1 } else { other - 1 }
+        if points[other] != points[at] { return other }
+    }
+    at
+}
+
+/// The nearest point after `at` in ring points[start..=end] that differs from it; `at` if all are equal.
+pub fn ring_next(points: [Point], start: u64, end: u64, at: u64) -> u64 {
+    let other = at
+    for _ in start..end {
+        other = if other + 1 >= end { start } else { other + 1 }
+        if points[other] != points[at] { return other }
+    }
+    at
+}
+

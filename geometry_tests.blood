@@ -1,0 +1,370 @@
+// Small cases whose answers can be read off a grid. python/differential.py covers the rest.
+namespace geometry.tests
+
+struct Shape {
+    points: Vec<geometry.Point>
+    rings: Vec<u64>
+    polygons: Vec<u64>
+}
+
+fn shape() -> Shape { Shape { points: [], rings: [0], polygons: [0] } }
+
+fn Shape.ring(mut shape: Shape, corners: [(f64, f64)]) {
+    for corner in corners { shape.points.push(geometry.Point { x: corner.0, y: corner.1 }) }
+    shape.points.push(geometry.Point { x: corners[0].0, y: corners[0].1 })
+    shape.rings.push(shape.points.len())
+}
+
+fn Shape.square(mut shape: Shape, low: f64, high: f64) { shape.ring([(low, low), (high, low), (high, high), (low, high)]) }
+
+/// The rings since the last polygon are one: a shell and its holes.
+fn Shape.close(mut shape: Shape) { shape.polygons.push(shape.rings.len() - 1) }
+
+fn square(low: f64, high: f64) -> Shape {
+    let made = shape()
+    made.square(low, high)
+    made.close()
+    made
+}
+
+fn square_with_hole(low: f64, high: f64, hole_low: f64, hole_high: f64) -> Shape {
+    let made = shape()
+    made.square(low, high)
+    made.square(hole_low, hole_high)
+    made.close()
+    made
+}
+
+fn holds(relation: str, a: Shape, b: Shape) -> bool {
+    let no_boxes: Vec<geometry.Box> = []
+    let no_items: Vec<u64> = []
+    let first = geometry.Area.new(a.points, a.rings, a.polygons, geometry.bounds_of(a.points, a.rings, a.polygons), no_boxes, no_items)
+    let second = geometry.Area.new(b.points, b.rings, b.polygons, geometry.bounds_of(b.points, b.rings, b.polygons), no_boxes, no_items)
+    if relation == "intersects" { geometry.intersects(first, second) } else { geometry.covers(first, second) }
+}
+
+fn fault_of(a: Shape) -> geometry.Validity { geometry.validity(a.points, a.rings, a.polygons, mut geometry.IndexRoom.new()) }
+
+fn clip_of(a: Shape, bounds: geometry.Box) -> geometry.Clipped {
+    let no_boxes: Vec<geometry.Box> = []
+    let no_items: Vec<u64> = []
+    let result = geometry.Clipped.new()
+    let area = geometry.Area.new(a.points, a.rings, a.polygons, geometry.bounds_of(a.points, a.rings, a.polygons), no_boxes, no_items)
+    assert geometry.clip(area, bounds, mut geometry.Clipper.new(), mut result) == .Done
+    assert geometry.validity(result.points, result.rings, result.polygons, mut geometry.IndexRoom.new()) == .Valid
+    result
+}
+
+fn size(result: geometry.Clipped) -> f64 { geometry.size_of(result.points, result.rings, result.polygons) }
+
+fn rectangle(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> geometry.Box {
+    geometry.Box { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y }
+}
+
+test "a polygon that fills a hole touches the polygon around it but is not covered" {
+    let ring = square_with_hole(0.0, 8.0, 2.0, 6.0)
+    assert holds("intersects", ring, square(2.0, 6.0))
+    assert !holds("covers", ring, square(2.0, 6.0))
+    assert !holds("intersects", ring, square(3.0, 5.0))
+    assert !holds("intersects", ring, square(2.0000000000000004, 5.999999999999999))
+}
+
+test "a hole strictly inside the other polygon keeps it from being covered" {
+    let ring = square_with_hole(0.0, 8.0, 2.0, 6.0)
+    assert !holds("covers", ring, square(1.0, 7.0))
+    assert !holds("covers", ring, square(0.0, 8.0))
+    assert holds("covers", square(0.0, 8.0), ring)
+}
+
+test "contact at one corner counts and a gap of one ulp does not" {
+    assert holds("intersects", square(0.0, 1.0), square(1.0, 2.0))
+    assert !holds("intersects", square(0.0, 1.0), square(1.0000000000000002, 2.0))
+    assert holds("covers", square(0.0, 1.0), square(0.0, 1.0))
+    assert !holds("covers", square(0.0, 1.0), square(0.0, 1.0000000000000002))
+}
+
+test "parts cover together what none covers alone" {
+    // A frame and the island in it meet only at the island's corners, which lie on the hole.
+    let whole = square_with_hole(0.0, 8.0, 2.0, 6.0)
+    whole.ring([(4.0, 2.0), (6.0, 4.0), (4.0, 6.0), (2.0, 4.0)])
+    whole.close()
+    let bridge = shape()
+    bridge.ring([(4.0, 1.0), (4.5, 2.0), (4.0, 3.0), (3.5, 2.0)])
+    bridge.close()
+    assert !holds("covers", whole, bridge)
+    let island = shape()
+    island.ring([(4.0, 2.0), (6.0, 4.0), (4.0, 6.0), (2.0, 4.0)])
+    island.close()
+    island.ring([(0.0, 0.0), (8.0, 0.0), (6.0, 2.0), (2.0, 2.0)])
+    island.close()
+    assert holds("covers", whole, island)
+}
+
+test "each rule of validity has a polygon that breaks only it" {
+    assert fault_of(square_with_hole(0.0, 8.0, 2.0, 6.0)) == .Valid
+    assert fault_of(square(0.0, std.f64.INFINITY)) == .NotFinite
+    let bow = shape()
+    bow.ring([(0.0, 0.0), (2.0, 2.0), (2.0, 0.0), (0.0, 2.0)])
+    bow.close()
+    assert fault_of(bow) == .SelfIntersection
+    let pinched = shape()
+    pinched.ring([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 0.0), (0.0, 4.0)])
+    pinched.close()
+    assert fault_of(pinched) == .RingSelfTouch
+    assert fault_of(square_with_hole(0.0, 1.0, 2.0, 3.0)) == .HoleOutsideShell
+    let nested = square_with_hole(0.0, 8.0, 1.0, 7.0)
+    nested.polygons.truncate(1)
+    nested.square(2.0, 6.0)
+    nested.close()
+    assert fault_of(nested) == .HolesNested
+    let shells = square(0.0, 8.0)
+    shells.square(1.0, 7.0)
+    shells.close()
+    assert fault_of(shells) == .ShellsNested
+    let cut_off = shape()
+    cut_off.square(0.0, 8.0)
+    cut_off.ring([(4.0, 0.0), (8.0, 4.0), (4.0, 8.0), (0.0, 4.0)])
+    cut_off.close()
+    assert fault_of(cut_off) == .InteriorDisconnected
+}
+
+test "a ring must be closed and have three distinct corners" {
+    let open = square(0.0, 1.0)
+    open.points[4] = geometry.Point { x: 5.0, y: 5.0 }
+    assert fault_of(open) == .RingNotClosed
+    let flat = shape()
+    flat.ring([(0.0, 0.0), (1.0, 1.0)])
+    flat.close()
+    assert fault_of(flat) == .RingTooShort
+}
+
+test "clipping keeps holes, opens those on the border and splits what comes apart" {
+    let ring = square_with_hole(0.0, 8.0, 2.0, 6.0)
+    let kept = clip_of(ring, rectangle(1.0, 1.0, 7.0, 7.0))
+    assert kept.rings.len() == 3 && size(kept) == 20.0
+    let opened = clip_of(ring, rectangle(-1.0, -1.0, 4.0, 9.0))
+    assert opened.rings.len() == 2 && size(opened) == 24.0
+    let split = clip_of(ring, rectangle(-1.0, 3.0, 9.0, 4.0))
+    assert split.polygons.len() == 3 && size(split) == 4.0
+}
+
+test "clipping drops contact along a side or at a corner" {
+    let ring = square_with_hole(0.0, 8.0, 2.0, 6.0)
+    assert clip_of(ring, rectangle(2.0, 2.0, 6.0, 6.0)).polygons.len() == 1
+    assert clip_of(ring, rectangle(8.0, 0.0, 9.0, 8.0)).polygons.len() == 1
+    assert clip_of(ring, rectangle(8.0, 8.0, 9.0, 9.0)).polygons.len() == 1
+    assert size(clip_of(ring, rectangle(0.0, 0.0, 2.0, 2.0))) == 4.0
+}
+
+test "a hole that touches the shell inside the rectangle splits the result there" {
+    let pinched = shape()
+    pinched.square(0.0, 8.0)
+    pinched.ring([(4.0, 0.0), (6.0, 4.0), (4.0, 6.0), (2.0, 4.0)])
+    pinched.close()
+    let below = clip_of(pinched, rectangle(-1.0, -1.0, 9.0, 4.0))
+    assert below.polygons.len() == 3 && size(below) == 24.0
+}
+
+test "a grid only tells what the exact predicate would" {
+    let ring = square_with_hole(0.0, 8.0, 2.0, 6.0)
+    let no_boxes: Vec<geometry.Box> = []
+    let no_items: Vec<u64> = []
+    let area = geometry.Area.new(ring.points, ring.rings, ring.polygons, rectangle(0.0, 0.0, 8.0, 8.0), no_boxes, no_items)
+    let grid = geometry.Grid.new()
+    grid.fill(area, 1000)
+    assert !grid.is_empty()
+    let told: u64 = 0
+    for column in 0..41 {
+        for row in 0..41 {
+            let p = geometry.Point { x: column.to_f64() * 0.25 - 1.0, y: row.to_f64() * 0.25 - 1.0 }
+            let location = grid.location(p)
+            if location == .Boundary { continue }
+            told += 1
+            assert location == geometry.locate(area, p)
+        }
+    }
+    assert told > 800
+    assert grid.location_of_box(rectangle(0.5, 0.5, 1.5, 7.5)) == .Inside
+    assert grid.location_of_box(rectangle(2.5, 2.5, 5.5, 5.5)) == .Outside
+    assert grid.location_of_box(rectangle(1.5, 3.0, 2.5, 4.0)) == .Boundary
+    // A side of the query on the boundary is not inside, however little of it is there.
+    assert grid.location_of_box(rectangle(1.0, 1.0, 2.0, 1.5)) != .Outside
+    assert grid.location_of_box(rectangle(6.0, 3.0, 6.0, 4.0)) == .Boundary
+}
+
+test "a tree query stops before the query it has no room for" {
+    let leaves = [rectangle(0.0, 0.0, 1.0 + i.to_f64(), 1.0) for i in 0..20]
+    let boxes = Vec.filled(geometry.box_tree_size(20), geometry.BOX_EMPTY)
+    let items = Vec.filled<u64>(20, 0)
+    geometry.library.tree_build(leaves, mut boxes, mut items)
+    let queries = Vec.filled(3, rectangle(0.0, 0.0, 1.0, 1.0))
+    let found: Vec<u64> = [0]
+    let few_queries = Vec.filled<u64>(19, 0)
+    let few_items = Vec.filled<u64>(19, 0)
+    // Not even one: it says how much that takes.
+    assert geometry.library.tree_query(boxes, items, queries, 0, mut few_queries, mut few_items, mut found) == 0
+    assert found[0] == 20
+    let more_queries = Vec.filled<u64>(59, 0)
+    let more_items = Vec.filled<u64>(59, 0)
+    assert geometry.library.tree_query(boxes, items, queries, 0, mut more_queries, mut more_items, mut found) == 2
+    assert found[0] == 40 && more_queries[39] == 1
+    assert geometry.library.tree_query(boxes, items, queries, 2, mut more_queries, mut more_items, mut found) == 3
+    assert found[0] == 20 && more_queries[0] == 2
+}
+
+test "polygons that rounding leaves no gap between are joined" {
+    // They touch at (1, 1), and on either side of it the gap is narrower than the rounding.
+    let pair = shape()
+    pair.ring([(1.0, 1.0), (9.0, 0.9999999999999998), (9.0, -1.0), (-9.0, -1.0), (-9.0, 0.9999999999999998)])
+    pair.close()
+    pair.ring([(1.0, 1.0), (9.0, 1.0000000000000002), (9.0, 3.0), (-9.0, 3.0), (-9.0, 1.0000000000000002)])
+    pair.close()
+    assert fault_of(pair) == .Valid
+    let joined = clip_of(pair, rectangle(0.0, 0.0, 2.0, 2.0))
+    assert joined.polygons.len() == 2 && size(joined) == 4.0
+}
+
+test "joined polygons keep their own holes" {
+    // The pair above and, away from it, an island with a lake in the lake of another.
+    let group = shape()
+    group.ring([(1.0, 1.0), (9.0, 0.9999999999999998), (9.0, -1.0), (-9.0, -1.0), (-9.0, 0.9999999999999998)])
+    group.close()
+    group.ring([(1.0, 1.0), (9.0, 1.0000000000000002), (9.0, 3.0), (-9.0, 3.0), (-9.0, 1.0000000000000002)])
+    group.close()
+    group.square(10.0, 20.0)
+    group.square(11.0, 19.0)
+    group.close()
+    group.square(12.0, 18.0)
+    group.square(13.0, 17.0)
+    group.close()
+    assert fault_of(group) == .Valid
+    let joined = clip_of(group, rectangle(0.0, 0.0, 21.0, 21.0))
+    assert joined.polygons.len() == 4 && joined.rings.len() == 6
+    assert (size(joined) - 27.0 - 36.0 - 20.0).abs() < 1e-9
+}
+
+test "land is not lost where rounding moves a cut edge across the tip of an inlet" {
+    // The tip at x = 4.2e-10 is an ulp above the lowest edge and an ulp inside the left side. The rounded edge
+    // passes above it, which turns the lowest left corner of that piece inside out. The two legs on the right are
+    // pieces of their own, so the result is valid without it.
+    let land = shape()
+    land.ring([
+        (-3.0, 1.506969234659746), (9.0, 3.668457389970172), (9.0, 2.05), (10.0, 2.05), (10.0, 4.0), (10.5, 4.0)
+        (10.5, 2.05), (11.0, 2.05), (11.0, 7.0), (4.105852149746392, 7.0), (4.005852149746391, 2.7688914379541556)
+        (3.9058521497463907, 7.0), (1.1026575639705185, 7.0), (1.0026575639705184, 2.2279439775169103)
+        (0.9026575639705186, 7.0), (0.10000000042049155, 7.0), (4.2049155113935433e-10, 2.0473412735630934)
+        (-0.09999999957950846, 7.0), (-3.0, 7.0)
+    ])
+    land.close()
+    assert fault_of(land) == .Valid
+    let result = clip_of(land, rectangle(4.204915511393543e-10, 2.0, 12.0, 2.22794397751691))
+    assert result.polygons.len() == 4 && (size(result) - 0.3571280086542892).abs() < 1e-14
+}
+
+test "a needle thinner than the rounding vanishes from the result" {
+    // The cut edge of the first comes out on the other side of its tips, and those of the second cross each other.
+    let first = shape()
+    first.ring([(0.969732364871544, 0.7427623058299622), (5.763922398531567, 7.645345243613868), (5.763922398531569, 7.64534524361387)])
+    first.close()
+    let second = shape()
+    second.ring([(0.3046391936564407, 0.11627307947568943), (6.979697338443112, 6.78398697942651), (6.9796973384431125, 6.783986979426511)])
+    second.close()
+    assert fault_of(first) == .Valid && fault_of(second) == .Valid
+    assert size(clip_of(first, rectangle(2.0992807200910693, 0.742762305829962, 7.0, 7.6453452436138685))) < 1e-14
+    assert size(clip_of(second, rectangle(4.06654969384228, 0.11627307947568943, 6.0, 6.783986979426511))) < 1e-14
+}
+
+test "a cut that is not rounded holds back the rounded ones before it" {
+    // The bottom side passes through the tip of the first inlet, and the right side an ulp from that of the second.
+    let land = shape()
+    land.ring([
+        (-3.0, 3.5451702169877803), (9.0, 0.3963437588300196), (9.0, 7.0), (4.1, 7.0), (4.0, 1.7083547830624202), (3.9, 7.0)
+        (3.100000000161214, 7.0), (3.0000000001612137, 1.9707569878665971), (2.9000000001612136, 7.0)
+        (1.1000000000000005, 7.0), (1.0000000000000004, 2.4955613976018602), (0.9000000000000005, 7.0), (-3.0, 7.0)
+    ])
+    land.close()
+    assert fault_of(land) == .Valid
+    let result = clip_of(land, rectangle(-3.0000000000000004, 1.70835478306242, 3.0000000001612137, 4.254827692327766))
+    assert (size(result) - 8.860607693485614).abs() < 1e-12
+}
+
+test "a wedge that rounding leaves no gap around is joined to the notch it is in" {
+    // Their tips touch at (1, 1). The wedge has two corners of the rectangle.
+    let pair = shape()
+    pair.ring([(-9.0, -7.0), (3.0, -7.0), (1.0, 1.0), (3.0, 9.0), (-9.0, 9.0)])
+    pair.close()
+    pair.ring([(1.0, 1.0), (3.0000000000000004, -7.0), (9.0, -7.0), (9.0, 9.0), (3.0000000000000004, 9.0)])
+    pair.close()
+    assert fault_of(pair) == .Valid
+    let joined = clip_of(pair, rectangle(0.0, 0.0, 2.0, 2.0))
+    assert joined.polygons.len() == 2 && size(joined) == 4.0
+}
+
+test "long rings are kept whole beside one that is cut, whichever way they run" {
+    for backward in [false, true] {
+        let pair = shape()
+        // Up a staircase and back down along another.
+        let corners: Vec<(f64, f64)> = []
+        for i in 0..40 { corners.push((i.to_f64(), i.to_f64())); corners.push(((i + 1).to_f64(), i.to_f64())) }
+        for i in 0..40 { corners.push(((40 - i).to_f64(), (42 - i).to_f64())); corners.push(((39 - i).to_f64(), (42 - i).to_f64())) }
+        if backward { corners.reverse() }
+        pair.ring(corners)
+        pair.close()
+        let whole = size_of_shape(pair)
+        pair.square(50.0, 60.0)
+        pair.close()
+        assert fault_of(pair) == .Valid
+        let kept = clip_of(pair, rectangle(-5.0, -5.0, 55.0, 55.0))
+        assert kept.polygons.len() == 3 && size(kept) == whole + 25.0
+    }
+}
+
+test "rings that cross give an outcome and not a trap" {
+    let crossed = square_with_hole(0.0, 4.0, 3.0, 6.0)
+    assert fault_of(crossed) == .SelfIntersection
+    let no_boxes: Vec<geometry.Box> = []
+    let no_items: Vec<u64> = []
+    let area = geometry.Area.new(crossed.points, crossed.rings, crossed.polygons, rectangle(0.0, 0.0, 6.0, 6.0), no_boxes, no_items)
+    for side in 1..12 {
+        let result = geometry.Clipped.new()
+        let outcome = geometry.clip(area, rectangle(-1.0, -1.0, side.to_f64() * 0.5, 5.0), mut geometry.Clipper.new(), mut result)
+        assert outcome == .Done || result.polygons.len() == 1
+    }
+}
+
+test "the edges found near a box are all that are not wholly beyond one side of it" {
+    let points: Vec<geometry.Point> = []
+    for i in 0u64..9 { points.push(geometry.Point { x: (i * 5 % 7).to_f64(), y: (i * 3 % 5).to_f64() }) }
+    points.push(points[0])
+    let rings: Vec<u64> = [0, 10]
+    let polygons: Vec<u64> = [0, 1]
+    let room = geometry.IndexRoom.new()
+    room.index(points, rings, polygons)
+    let area = geometry.Area.new(points, rings, polygons, rectangle(0.0, 0.0, 6.0, 4.0), room.boxes, room.items)
+    for number in 0u64..7 * 7 * 5 * 5 {
+        let near = rectangle((number % 7).to_f64(), (number / 49 % 5).to_f64(), (number / 7 % 7).to_f64(), (number / 245).to_f64())
+        if near.min_x > near.max_x || near.min_y > near.max_y { continue }
+        for leaf in 0u64..2 {
+            let run = area.run(leaf)
+            let expected: u64 = 0
+            for i in run.start..run.end {
+                if geometry.boxes_meet(geometry.box_of_segment(points[i], points[i + 1]), near) { expected = expected | (1 << (i - run.start)) }
+            }
+            assert area.edges_near(run, near) == expected
+        }
+    }
+}
+
+test "a ring that is a single point has no inside, and does not trap" {
+    let dot = shape()
+    dot.ring([(1.0, 1.0), (1.0, 1.0), (1.0, 1.0)])
+    dot.close()
+    assert fault_of(dot) == .RingTooShort
+    // Beside it, so that no rectangle here holds the whole, which would come back as it is.
+    dot.square(5.0, 6.0)
+    dot.close()
+    assert clip_of(dot, rectangle(1.0, 1.0, 2.0, 2.0)).polygons.len() == 1
+    assert clip_of(dot, rectangle(0.0, 0.0, 1.0, 1.0)).polygons.len() == 1
+}
+
+fn size_of_shape(a: Shape) -> f64 { geometry.size_of(a.points, a.rings, a.polygons) }
