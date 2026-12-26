@@ -1,0 +1,389 @@
+// Fewer points in lines and rings, by Douglas and Peucker's rule. See NOTICE.
+namespace geometry
+
+/// How a line of the input is shortened.
+pub const LINE_IS_OPEN: u8 = 0
+/// It ends where it starts, and that point stays.
+pub const LINE_IS_CLOSED: u8 = 1
+/// Its first point may go as well.
+pub const LINE_IS_RING: u8 = 2
+
+/// The point between two others that is farthest from the segment between them, the first if several are, and its
+/// distance.
+priv fn farthest_between(points: [Point], from: u64, to: u64) -> (u64, f64) {
+    let a = points[from]
+    let b = points[to]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let square = dx * dx + dy * dy
+    let best = from
+    // Squares of distances, times the square of the segment's length unless that is none, so as not to divide.
+    let most = -1.0
+    if square == 0.0 {
+        for i in from + 1..to {
+            let x = points[i].x - a.x
+            let y = points[i].y - a.y
+            let away = x * x + y * y
+            if away > most {
+                most = away
+                best = i
+            }
+        }
+        return (best, std.f64.sqrt(most))
+    }
+    let inner = points[from + 1..to]
+    for i in 0..inner.len() {
+        let x = inner[i].x - a.x
+        let y = inner[i].y - a.y
+        let along = x * dx + y * dy
+        let across = x * dy - y * dx
+        let away = across * across
+        if along <= 0.0 { away = (x * x + y * y) * square } else if along >= square {
+            let past_x = inner[i].x - b.x
+            let past_y = inner[i].y - b.y
+            away = (past_x * past_x + past_y * past_y) * square
+        }
+        if away > most {
+            most = away
+            best = from + 1 + i
+        }
+    }
+    (best, segment_distance(points[best], a, b))
+}
+
+/// Mark the points of each line that stay, when each line is taken by itself.
+pub fn simplify_lines(points: [Point], lines: [u64], kinds: [u8], tolerance: f64, mut stays: [u8]) {
+    let waiting: Vec<(u64, u64)> = []
+    for line in 1..lines.len() {
+        let start = lines[line - 1]
+        let end = lines[line]
+        if start == end { continue }
+        let last = end - 1
+        stays[start] = 1
+        stays[last] = 1
+        waiting.push((start, last))
+        while waiting.len() > 0 {
+            let (from, to) = waiting[waiting.len() - 1]
+            waiting.truncate(waiting.len() - 1)
+            if to <= from + 1 { continue }
+            let (middle, away) = farthest_between(points, from, to)
+            if away <= tolerance { continue }
+            stays[middle] = 1
+            waiting.push((middle, to))
+            waiting.push((from, middle))
+        }
+        if kinds[line - 1] != LINE_IS_RING { continue }
+        let second = start + 1
+        while second < last && stays[second] == 0 { second += 1 }
+        let before = last - 1
+        while before > start && stays[before] == 0 { before -= 1 }
+        // A triangle stays as it is.
+        if second >= before { continue }
+        let kept = 0u64
+        for i in second..before + 1 { kept += stays[i].to_u64() }
+        if kept < 2 { continue }
+        if segment_distance(points[start], points[second], points[before]) <= tolerance {
+            stays[start] = 0
+            stays[last] = 0
+        }
+    }
+}
+
+priv const NO_POINT: u32 = 4_294_967_295
+priv const NO_NODE: u32 = 4_294_967_295
+priv const RUN: u64 = 8
+
+/// A segment that skips points and is not within one run, in a list of the smallest node with all it stands for.
+@derive(Copy)
+priv struct Skip {
+    from: u32
+    next: u32
+}
+
+/// The segments of all lines as they are so far. Boxes over runs of eight points, runs of eight runs, and so on, are
+/// never made again: a segment that skips points stays within the box of those it stands for.
+priv struct Web {
+    points: Vec<Point>
+    /// The other end of the segment from each point, or NO_POINT.
+    ends: Vec<u32>
+    boxes: Vec<Box>
+    /// Where each level starts in `boxes`, runs first.
+    levels: Vec<u64>
+    /// The first of each node's list in `skips`.
+    lists: Vec<u32>
+    skips: Vec<Skip>
+}
+
+priv fn Web.new(move points: Vec<Point>, is_last: Vec<bool>) -> Web {
+    let count = points.len()
+    let ends = [if is_last[i] { NO_POINT } else { i.to_u32() + 1 } for i in 0..count]
+    let boxes: Vec<Box> = []
+    let levels: Vec<u64> = [0]
+    let start = 0u64
+    while start < count {
+        let bounds = BOX_EMPTY
+        for i in start..std.num.min(start + RUN, count) {
+            if ends[i] != NO_POINT { bounds = box_union(bounds, box_of_segment(points[i], points[i + 1])) }
+        }
+        boxes.push(bounds)
+        start += RUN
+    }
+    levels.push(boxes.len())
+    while levels[levels.len() - 1] - levels[levels.len() - 2] > 1 {
+        let below = levels[levels.len() - 2]
+        let end = levels[levels.len() - 1]
+        while below < end {
+            let bounds = BOX_EMPTY
+            for i in below..std.num.min(below + RUN, end) { bounds = box_union(bounds, boxes[i]) }
+            boxes.push(bounds)
+            below += RUN
+        }
+        levels.push(boxes.len())
+    }
+    let lists = Vec.filled<u32>(boxes.len(), NO_NODE)
+    Web { points: points, ends: ends, boxes: boxes, levels: levels, lists: lists, skips: [] }
+}
+
+/// Put one segment in the place of those between two points, which are gone. `first..last` are all points it stands
+/// for, more than between its ends if it goes over the start of a ring.
+priv fn Web.replace(mut web: Web, from: u64, to: u64, first: u64, last: u64) {
+    web.ends[from] = to.to_u32()
+    let level = 0u64
+    let a = first / RUN
+    let b = (last - 1) / RUN
+    if a == b { return }
+    while a != b {
+        a /= RUN
+        b /= RUN
+        level += 1
+    }
+    let node = web.levels[level] + a
+    web.skips.push(Skip { from: from.to_u32(), next: web.lists[node] })
+    web.lists[node] = web.skips.len().to_u32() - 1
+}
+
+/// Whether two segments cross or touch other than end to end, or are the same.
+priv fn is_in_the_way(a: Point, b: Point, c: Point, d: Point) -> bool {
+    if !boxes_meet(box_of_segment(a, b), box_of_segment(c, d)) { return false }
+    let c_side = orientation(a, b, c)
+    let d_side = orientation(a, b, d)
+    if c_side * d_side > 0 { return false }
+    let a_side = orientation(c, d, a)
+    let b_side = orientation(c, d, b)
+    if a_side * b_side > 0 { return false }
+    if c_side == 0 && d_side == 0 {
+        // All on one line: only a single end in common is no harm.
+        let low = box_of_segment(a, b)
+        let high = box_of_segment(c, d)
+        let is_one_point = greater(low.min_x, high.min_x) == lesser(low.max_x, high.max_x) && greater(low.min_y, high.min_y) == lesser(low.max_y, high.max_y)
+        if !is_one_point { return true }
+        return !(a == c || a == d || b == c || b == d)
+    }
+    if c_side == 0 { return !(c == a || c == b) }
+    if d_side == 0 { return !(d == a || d == b) }
+    if a_side == 0 { return !(a == c || a == d) }
+    if b_side == 0 { return !(b == c || b == d) }
+    true
+}
+
+/// Whether a segment would cross or cover another that is there now, leaving out those from points `first..last`.
+priv fn Web.is_blocked(web: Web, a: Point, b: Point, first: u64, last: u64, mut waiting: Vec<(u64, u64)>) -> bool {
+    let bounds = box_of_segment(a, b)
+    waiting.clear()
+    waiting.push((web.levels.len() - 2, 0))
+    while waiting.len() > 0 {
+        let (level, index) = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let node = web.levels[level] + index
+        let skip = web.lists[node]
+        while skip != NO_NODE {
+            let entry = web.skips[skip.to_u64()]
+            skip = entry.next
+            let from = entry.from.to_u64()
+            let to = web.ends[from]
+            if to == NO_POINT || (from >= first && from < last) { continue }
+            if is_in_the_way(web.points[from], web.points[to.to_u64()], a, b) { return true }
+        }
+        if level == 0 {
+            for from in index * RUN..std.num.min(index * RUN + RUN, web.points.len()) {
+                let to = web.ends[from]
+                if to == NO_POINT || (from >= first && from < last) { continue }
+                let end = to.to_u64()
+                // Those that leave the run are in a list, or on their way out of the next one's start.
+                if end > index * RUN + RUN || end < index * RUN { continue }
+                if !boxes_meet(box_of_segment(web.points[from], web.points[end]), bounds) { continue }
+                if is_in_the_way(web.points[from], web.points[end], a, b) { return true }
+            }
+            continue
+        }
+        let below = web.levels[level - 1]
+        for child in index * RUN..std.num.min(index * RUN + RUN, web.levels[level] - below) {
+            if boxes_meet(web.boxes[below + child], bounds) { waiting.push((level - 1, child)) }
+        }
+    }
+    false
+}
+
+/// Whether a ray to the right of a point crosses a segment.
+@inline
+priv fn ray_crosses(p: Point, a: Point, b: Point) -> bool {
+    if (a.y > p.y) == (b.y > p.y) { return false }
+    let side = orientation(a, b, p)
+    if b.y < a.y { side < 0 } else { side > 0 }
+}
+
+/// The same for all lines together: no segment may come to cross or cover another, and no line may come to be on the
+/// other side of one. Lines that end where they start keep four points, others two.
+pub fn simplify_together(points: [Point], lines: [u64], kinds: [u8], tolerance: f64, mut stays: [u8]) {
+    let count = lines.len() - 1
+    let order = [line for line in 0..count]
+    if count > 16 {
+        order = hilbert_order([if lines[line] == lines[line + 1] { box_of_segment(Point { x: 0.0, y: 0.0 }, Point { x: 0.0, y: 0.0 }) } else { box_of_points(points, lines[line], lines[line + 1] - 1) } for line in 0..count])
+    }
+    let own: Vec<Point> = Vec.with_capacity<Point>(points.len())
+    let is_last = Vec.filled<bool>(points.len(), false)
+    let starts = Vec.filled<u64>(count, 0)
+    for line in order {
+        starts[line] = own.len()
+        for i in lines[line]..lines[line + 1] { own.push(points[i]) }
+        if lines[line + 1] > lines[line] { is_last[own.len() - 1] = true }
+    }
+    if own.len() == 0 { return }
+    let marks = [if lines[line] + 1 >= lines[line + 1] { BOX_EMPTY } else { box_of_segment(points[lines[line]], points[lines[line] + 1]) } for line in 0..count]
+    let mark_boxes = Vec.filled<Box>(box_tree_size(count), BOX_EMPTY)
+    let mark_items = Vec.filled<u64>(count, 0)
+    if count > 1 { box_tree_build(marks, [line for line in 0..count], mut mark_boxes, mut mark_items) }
+    let web = Web.new(move own, is_last)
+    let leaf_of = Vec.filled<u64>(count, 0)
+    if count > 1 { for leaf in 0..count { leaf_of[mark_items[leaf]] = leaf } }
+    let marks_of = [starts[line] for line in 0..count]
+    let shortener = Shortener { web: web, marks_of: marks_of, leaf_of: leaf_of, starts: starts, mark_boxes: mark_boxes, mark_items: mark_items, waiting: [], nodes: [] }
+    for line in 0..count {
+        let size = lines[line + 1] - lines[line]
+        if size == 0 { continue }
+        let start = shortener.starts[line]
+        shortener.shorten(line, start, start + size - 1, kinds[line], tolerance)
+        for i in 0..size { stays[lines[line] + i] = 0 }
+        let at = start
+        if shortener.web.ends[start] == NO_POINT && size > 1 {
+            // The first point is gone.
+            while shortener.web.ends[at] == NO_POINT { at += 1 }
+        } else {
+            stays[lines[line]] = 1
+            stays[lines[line] + size - 1] = 1
+        }
+        while at < start + size - 1 && shortener.web.ends[at] != NO_POINT {
+            stays[lines[line] + at - start] = 1
+            let end = shortener.web.ends[at].to_u64()
+            if end <= at { break }
+            at = end
+        }
+    }
+}
+
+priv struct Shortener {
+    web: Web
+    /// Where each line starts in the web.
+    starts: Vec<u64>
+    /// The first point that is left of each line.
+    marks_of: Vec<u64>
+    leaf_of: Vec<u64>
+    /// Boxes around that, and the second point.
+    mark_boxes: Vec<Box>
+    mark_items: Vec<u64>
+    waiting: Vec<(u64, u64, u64)>
+    nodes: Vec<(u64, u64)>
+}
+
+/// The point that stands for another line: its first if it was shortened before this one, or else its second.
+@inline
+priv fn Shortener.mark(shortener: Shortener, line: u64, other: u64) -> Point {
+    shortener.web.points[if other < line { shortener.marks_of[other] } else { shortener.starts[other] + 1 }]
+}
+
+/// Whether the mark of another line would change sides of `line` if the points between two were left out.
+priv fn Shortener.jumps(shortener: Shortener, line: u64, first: u64, last: u64) -> bool {
+    if shortener.starts.len() < 2 { return false }
+    let points: [Point] = shortener.web.points
+    let tree = BoxTree.view_of(shortener.mark_boxes, shortener.mark_items)
+    let cursor = tree.cursor(box_of_points(points, first, last))
+    while true {
+        let leaf = tree.next(mut cursor)
+        if leaf >= shortener.mark_items.len() { break }
+        let other = shortener.mark_items[leaf]
+        if other == line { continue }
+        let p = shortener.mark(line, other)
+        let is_across = ray_crosses(p, points[first], points[last])
+        for i in first..last {
+            if ray_crosses(p, points[i], points[i + 1]) { is_across = !is_across }
+        }
+        if is_across { return true }
+    }
+    false
+}
+
+priv fn Shortener.shorten(mut shortener: Shortener, line: u64, start: u64, last: u64, kind: u8, tolerance: f64) {
+    let least = if kind == LINE_IS_OPEN { 2u64 } else { 4u64 }
+    // Points so far, or none before there is a segment.
+    let kept = 0u64
+    shortener.waiting.clear()
+    if last > start { shortener.waiting.push((start, last, 1)) }
+    while shortener.waiting.len() > 0 {
+        let (from, to, depth) = shortener.waiting[shortener.waiting.len() - 1]
+        shortener.waiting.truncate(shortener.waiting.len() - 1)
+        if to == from + 1 {
+            kept = if kept == 0 { 2 } else { kept + 1 }
+            continue
+        }
+        let (middle, away) = farthest_between(shortener.web.points, from, to)
+        let is_allowed = away <= tolerance && (kept >= least || depth + 1 >= least)
+        if is_allowed {
+            let a = shortener.web.points[from]
+            let b = shortener.web.points[to]
+            is_allowed = !shortener.web.is_blocked(a, b, from, to, mut shortener.nodes) && !shortener.jumps(line, from, to)
+        }
+        if is_allowed {
+            for i in from + 1..to { shortener.web.ends[i] = NO_POINT }
+            shortener.web.replace(from, to, from, to)
+            kept = if kept == 0 { 2 } else { kept + 1 }
+            continue
+        }
+        shortener.waiting.push((middle, to, depth + 1))
+        shortener.waiting.push((from, middle, depth + 1))
+    }
+    if kind == LINE_IS_RING && kept > least { shortener.shorten_start(line, start, last, tolerance) }
+}
+
+/// Leave out the first point of a ring if that is allowed as well.
+priv fn Shortener.shorten_start(mut shortener: Shortener, line: u64, start: u64, last: u64, tolerance: f64) {
+    let second = shortener.web.ends[start].to_u64()
+    let before = last - 1
+    while shortener.web.ends[before] == NO_POINT { before -= 1 }
+    let p = shortener.web.points[start]
+    let a = shortener.web.points[before]
+    let b = shortener.web.points[second]
+    if segment_distance(p, a, b) > tolerance { return }
+    if orientation(a, b, p) != 0 {
+        if shortener.web.is_blocked(a, b, 0, 0, mut shortener.nodes) { return }
+        if shortener.starts.len() > 1 {
+            let corner = [a, p, b]
+            let tree = BoxTree.view_of(shortener.mark_boxes, shortener.mark_items)
+            let cursor = tree.cursor(box_of_points(corner, 0, 2))
+            while true {
+                let leaf = tree.next(mut cursor)
+                if leaf >= shortener.mark_items.len() { break }
+                let other = shortener.mark_items[leaf]
+                if other == line { continue }
+                let mark = shortener.mark(line, other)
+                let is_across = ray_crosses(mark, a, p) != ray_crosses(mark, p, b)
+                if is_across != ray_crosses(mark, a, b) { return }
+            }
+        }
+    }
+    shortener.web.ends[start] = NO_POINT
+    shortener.web.replace(before, second, start, last)
+    shortener.marks_of[line] = before
+    let count = shortener.starts.len()
+    if count < 2 { return }
+    box_tree_grow(count, shortener.leaf_of[line], box_of_segment(a, a), mut shortener.mark_boxes)
+}

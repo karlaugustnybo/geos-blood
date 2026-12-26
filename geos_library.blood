@@ -690,3 +690,14 @@ pub fn polygonize(points: [geometry.Point], lines: [u64], rule: u32, mut uses: [
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
     if may_overlap { 2 } else { 1 }
 }
+
+/// Mark the points that stay when lines are shortened, each by itself or minding all others. Answers 0 for a trap.
+@export("geos_simplify")
+pub fn simplify(points: [geometry.Point], lines: [u64], kinds: [u8], tolerance: f64, is_together: u32, mut stays: [u8]) -> u64 {
+    if is_together == 1 {
+        geometry.simplify_together(points, lines, kinds, tolerance, mut stays)
+    } else {
+        geometry.simplify_lines(points, lines, kinds, tolerance, mut stays)
+    }
+    1
+}
