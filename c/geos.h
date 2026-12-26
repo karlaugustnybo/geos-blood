@@ -120,6 +120,9 @@ Geom *bag_close(Bag *bag, int type_if_empty);
 Geom *bag_close_as(Bag *bag, int type);
 void bag_drop(Bag *bag);
 
+/// Whether a geometry breaks no rule. Whoever asks in a call from outside answers for traps.
+bool is_valid(const Geom *g);
+
 // Slices as Blood takes them.
 #define LAYER_TYPES const double *, size_t, const uint64_t *, size_t, const uint64_t *, size_t, const Box *, size_t, const uint64_t *, size_t
 #define LAYER(l) (l).points, (l).point_count, (l).rings, (l).ring_offsets, (l).polygons, (l).polygon_offsets, \

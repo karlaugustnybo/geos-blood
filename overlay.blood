@@ -334,8 +334,9 @@ priv fn depth_at(strands: Strands, index: StrandIndex, part_of: [u64], own: u64,
     depth
 }
 
+/// `.Around` is all that the first goes around, whichever way.
 @derive(Copy, Eq)
-pub enum Operation { Intersection, Union, Difference, Either }
+pub enum Operation { Intersection, Union, Difference, Either, Around }
 
 @inline
 priv fn holds(operation: Operation, in_a: bool, in_b: bool) -> bool {
@@ -344,11 +345,14 @@ priv fn holds(operation: Operation, in_a: bool, in_b: bool) -> bool {
         .Union => in_a || in_b
         .Difference => in_a && !in_b
         .Either => in_a != in_b
+        .Around => in_a
     }
 }
 
 @inline
-priv fn holds_at(operation: Operation, depth: Depth) -> bool { holds(operation, depth.a > 0, depth.b > 0) }
+priv fn holds_at(operation: Operation, depth: Depth) -> bool {
+    if operation == .Around { depth.a != 0 } else { holds(operation, depth.a > 0, depth.b > 0) }
+}
 
 /// The parts of a result. Shells run clockwise and holes counterclockwise.
 pub struct Parts {
@@ -682,4 +686,14 @@ pub fn overlay(
     if outcome != .Done { return outcome }
     let only_areas = !keeps_collapsed && a_lines.points.len() == 0 && b_lines.points.len() == 0 && (operation != .Intersection || !has_two)
     graph.take(strands, operation, only_areas, mut parts)
+}
+
+/// The area that a ring goes around, however it crosses itself.
+pub fn area_in_ring(ring: [Point], mut parts: Parts) -> Outcome {
+    let strands = Strands.new()
+    strands.add(ring, true, Weight { a: 1, b: 0, lines: 0 })
+    let graph = Graph.new(strands, Network { nodes: [], list: [], whole_rings: [] })
+    let outcome = settle(mut strands, mut graph, true)
+    if outcome != .Done { return outcome }
+    graph.take(strands, .Around, true, mut parts)
 }

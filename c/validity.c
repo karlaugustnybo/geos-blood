@@ -55,6 +55,11 @@ static uint64_t fault_of(const Geom *g, bool allows_self_touch, double *place) {
     return VALID;
 }
 
+bool is_valid(const Geom *g) {
+    double place[2];
+    return fault_of(g, false, place) == VALID;
+}
+
 API char GEOSisValid_r(H h, const Geom *g) {
     double place[2];
     uint64_t fault = fault_of(g, false, place);

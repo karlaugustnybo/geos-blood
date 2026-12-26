@@ -840,3 +840,12 @@ pub fn cell_shares(
     geometry.add_cell_shares(geometry.Area.new(points, rings, polygons, bounds[0], boxes, items), is_line == 1, grid[0], columns, rows, mut cells)
     1
 }
+
+/// The area that a ring goes around, however it crosses itself. Answers 0 for a trap and 2 if that cannot be found.
+@export("geos_area_in_ring")
+pub fn area_in_ring(ring: [geometry.Point], to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    if geometry.area_in_ring(ring, mut parts) != .Done { return 2 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
