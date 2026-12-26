@@ -1,0 +1,706 @@
+// Everything within a distance of a geometry, or for a negative distance, everything farther than that from outside.
+//
+// A curve is drawn along each line and ring at the distance, which may cross itself and others. A place is in the
+// result if the curves go around it more often one way than the other, which is what the plane graph tells.
+//
+// So that results have the same corners as those of GEOS, how curves are drawn (where arcs start, when corners are
+// left out, how mitres are cut) follows the offset curve builder of the JTS Topology Suite. See NOTICE.
+namespace geometry
+
+@derive(Copy, Eq)
+pub enum Cap { Round, Flat, Square }
+@derive(Copy, Eq)
+pub enum Join { Round, Mitre, Bevel }
+
+@derive(Copy)
+pub struct BufferStyle {
+    /// Edges to a quarter of a circle.
+    pub quarter: u64
+    pub cap: Cap
+    pub join: Join
+    /// How far the point of a mitre may be from its corner, in distances.
+    pub mitre_limit: f64
+    /// Whether lines get only the side that is left for a positive distance and right for a negative one.
+    pub is_single_sided: bool
+}
+
+const PI: f64 = 3.141592653589793
+/// Points of a curve nearer than this part of the distance are one.
+const CURVE_STEP_MIN: f64 = 1e-6
+/// Corners where the offset edges end this near to each other get one point.
+const CORNER_GAP_MIN: f64 = 1e-3
+/// Concave corners this shallow, in distances, make no difference to the result.
+const SHALLOW_MAX: f64 = 0.01
+/// With arcs this fine, a curve goes this much nearer to the corner than to itself where it turns within one.
+const QUARTER_FINE_MIN: u64 = 8
+const CLOSING_FACTOR: f64 = 80.0
+
+/// Draws the curve along points that are added one by one.
+priv struct Curve {
+    style: BufferStyle
+    distance: f64
+    points: Vec<Point>
+    before: Point
+    here: Point
+    next: Point
+    /// The edge from `before` to `here`, moved sideways, and the one from `here` to `next`.
+    from: Point
+    to: Point
+    next_from: Point
+    next_to: Point
+    /// 1 to draw on the left, -1 on the right.
+    side: f64
+    step_min: f64
+    has_narrow_angle: bool
+}
+
+priv fn Curve.new(style: BufferStyle, distance: f64) -> Curve {
+    let zero = Point { x: 0.0, y: 0.0 }
+    Curve {
+        style: style, distance: distance, points: [], before: zero, here: zero, next: zero
+        from: zero, to: zero, next_from: zero, next_to: zero
+        side: 1.0, step_min: distance * CURVE_STEP_MIN, has_narrow_angle: false
+    }
+}
+
+@inline
+priv fn Curve.put(mut curve: Curve, p: Point) {
+    if curve.points.len() > 0 && distance_of(curve.points[curve.points.len() - 1], p) < curve.step_min { return }
+    curve.points.push(p)
+}
+
+priv fn Curve.close(mut curve: Curve) {
+    if curve.points.len() < 1 || curve.points[0] == curve.points[curve.points.len() - 1] { return }
+    let first = curve.points[0]
+    curve.points.push(first)
+}
+
+/// The edge a..b moved sideways.
+@inline
+priv fn moved_edge(a: Point, b: Point, distance: f64) -> (Point, Point) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length = std.f64.sqrt(dx * dx + dy * dy)
+    let x = distance * dx / length
+    let y = distance * dy / length;
+    (Point { x: a.x - y, y: a.y + x }, Point { x: b.x - y, y: b.y + x })
+}
+
+priv fn Curve.start(mut curve: Curve, first: Point, second: Point, side: f64) {
+    curve.here = first
+    curve.next = second
+    curve.side = side
+    let (from, to) = moved_edge(first, second, side * curve.distance)
+    curve.next_from = from
+    curve.next_to = to
+}
+
+priv fn Curve.go_on(mut curve: Curve, p: Point, with_start: bool) {
+    curve.before = curve.here
+    curve.here = curve.next
+    curve.next = p
+    curve.from = curve.next_from
+    curve.to = curve.next_to
+    if curve.here == curve.next { return }
+    let (from, to) = moved_edge(curve.here, p, curve.side * curve.distance)
+    curve.next_from = from
+    curve.next_to = to
+    let turn = orientation(curve.before, curve.here, p)
+    if turn == 0 {
+        curve.turn_back(with_start)
+    } else if (turn < 0) == (curve.side > 0.0) {
+        curve.turn_outside(turn > 0, with_start)
+    } else {
+        curve.turn_inside()
+    }
+}
+
+/// Straight on nothing is needed, but straight back there is a half circle or its replacement.
+priv fn Curve.turn_back(mut curve: Curve, with_start: bool) {
+    let a = curve.here
+    let forward = (a.x - curve.before.x) * (curve.next.x - a.x) + (a.y - curve.before.y) * (curve.next.y - a.y)
+    if forward > 0.0 { return }
+    let to = curve.to
+    let next_from = curve.next_from
+    if curve.style.join == .Round {
+        curve.corner_arc(a, to, next_from, false)
+        return
+    }
+    if with_start { curve.put(to) }
+    curve.put(next_from)
+}
+
+priv fn Curve.turn_outside(mut curve: Curve, is_ccw: bool, with_start: bool) {
+    let to = curve.to
+    let next_from = curve.next_from
+    if distance_of(to, next_from) < curve.distance * CORNER_GAP_MIN {
+        // The end of the longer edge, which changes the area least.
+        curve.put(if distance_of(curve.before, curve.here) > distance_of(curve.here, curve.next) { to } else { next_from })
+        return
+    }
+    match curve.style.join {
+        .Mitre => curve.mitre()
+        .Bevel => {
+            curve.put(to)
+            curve.put(next_from)
+        }
+        .Round => {
+            if with_start { curve.put(to) }
+            curve.corner_arc(curve.here, to, next_from, is_ccw)
+            curve.put(next_from)
+        }
+    }
+}
+
+priv fn Curve.turn_inside(mut curve: Curve) {
+    let to = curve.to
+    let next_from = curve.next_from
+    if segment_contact(curve.from, to, next_from, curve.next_to) != .Apart {
+        curve.put(meeting_point(curve.from, to, next_from, curve.next_to))
+        return
+    }
+    // The moved edges miss each other. Going nearly back to the corner keeps the curve out of the result.
+    curve.has_narrow_angle = true
+    if distance_of(to, next_from) < curve.distance * CORNER_GAP_MIN {
+        curve.put(to)
+        return
+    }
+    let corner = curve.here
+    let factor = if curve.style.quarter >= QUARTER_FINE_MIN && curve.style.join == .Round { CLOSING_FACTOR } else { 1.0 }
+    curve.put(to)
+    curve.put(Point { x: (factor * to.x + corner.x) / (factor + 1.0), y: (factor * to.y + corner.y) / (factor + 1.0) })
+    curve.put(Point { x: (factor * next_from.x + corner.x) / (factor + 1.0), y: (factor * next_from.y + corner.y) / (factor + 1.0) })
+    curve.put(next_from)
+}
+
+/// Where two segments meet that are known to.
+priv fn meeting_point(a: Point, b: Point, c: Point, d: Point) -> Point {
+    if on_segment(c, a, b) { return c }
+    if on_segment(d, a, b) { return d }
+    if on_segment(a, c, d) { return a }
+    if on_segment(b, c, d) { return b }
+    crossing_point(a, b, c, d)
+}
+
+/// An arc around `center` between two points of the curve, which are added too.
+priv fn Curve.corner_arc(mut curve: Curve, center: Point, from: Point, to: Point, is_ccw: bool) {
+    let start = std.f64.atan2(from.y - center.y, from.x - center.x)
+    let end = std.f64.atan2(to.y - center.y, to.x - center.x)
+    if is_ccw {
+        if start >= end { start -= 2.0 * PI }
+    } else if start <= end { start += 2.0 * PI }
+    curve.put(from)
+    curve.arc(center, start, end, is_ccw)
+    curve.put(to)
+}
+
+/// The points of an arc, the last one left out.
+priv fn Curve.arc(mut curve: Curve, center: Point, start: f64, end: f64, is_ccw: bool) {
+    let total = (start - end).abs()
+    let count = (total / (HALF_PI / curve.style.quarter.to_f64()) + 0.5).floor()
+    if count < 1.0 { return }
+    let step = (if is_ccw { total } else { -total }) / count
+    for i in 0..count.to_u64() {
+        let angle = start + i.to_f64() * step
+        curve.put(Point { x: center.x + curve.distance * snapped(std.f64.cos(angle)), y: center.y + curve.distance * snapped(std.f64.sin(angle)) })
+    }
+}
+
+/// A sine or cosine that is 0 but for rounding.
+@inline
+priv fn snapped(part: f64) -> f64 { if part.abs() < 5e-16 { 0.0 } else { part } }
+
+/// Where the lines through a, b and c, d meet, if they do.
+priv fn lines_meet(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+    // From the middle of what is common to both, to lose few digits.
+    let middle = Point { x: (a.x + d.x) / 2.0, y: (a.y + d.y) / 2.0 }
+    let ax = a.x - middle.x
+    let ay = a.y - middle.y
+    let cx = c.x - middle.x
+    let cy = c.y - middle.y
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let vx = d.x - c.x
+    let vy = d.y - c.y
+    let turn = ux * vy - uy * vx
+    if turn == 0.0 { return .None }
+    let along = ((cx - ax) * vy - (cy - ay) * vx) / turn
+    let p = Point { x: middle.x + (ax + along * ux), y: middle.y + (ay + along * uy) }
+    if p.x.is_finite() && p.y.is_finite() { .Some(p) } else { .None }
+}
+
+priv fn Curve.mitre(mut curve: Curve) {
+    let to = curve.to
+    let next_from = curve.next_from
+    let limit = curve.style.mitre_limit * curve.distance
+    if lines_meet(curve.from, to, next_from, curve.next_to) is .Some(p) {
+        if distance_of(p, curve.here) <= limit {
+            curve.put(p)
+            return
+        }
+    }
+    if segment_distance(curve.here, to, next_from) < limit {
+        // Cut the mitre off at the limit, square to its middle.
+        let corner = curve.here
+        let x = to.x - corner.x + next_from.x - corner.x
+        let y = to.y - corner.y + next_from.y - corner.y
+        let length = std.f64.sqrt(x * x + y * y)
+        // For a turn that goes nearly back, the middle is known better from the edges.
+        let ux = x / length
+        let uy = y / length
+        if length < 1e-6 * curve.distance {
+            let along = distance_of(curve.before, corner)
+            ux = (corner.x - curve.before.x) / along
+            uy = (corner.y - curve.before.y) / along
+        }
+        let tip = Point { x: corner.x + limit * ux, y: corner.y + limit * uy }
+        let one = Point { x: tip.x - curve.distance * uy, y: tip.y + curve.distance * ux }
+        let two = Point { x: tip.x + curve.distance * uy, y: tip.y - curve.distance * ux }
+        if line_meets_segment(curve.from, to, one, two) is .Some(p) {
+            if line_meets_segment(next_from, curve.next_to, one, two) is .Some(q) {
+                curve.put(p)
+                curve.put(q)
+                return
+            }
+        }
+    }
+    curve.put(to)
+    curve.put(next_from)
+}
+
+priv fn line_meets_segment(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+    let one = orientation(a, b, c)
+    let two = orientation(a, b, d)
+    if one * two > 0 { return .None }
+    lines_meet(a, b, c, d)
+}
+
+/// Around the end `b` of a line that comes from `a`, from its left to its right.
+priv fn Curve.cap(mut curve: Curve, a: Point, b: Point) {
+    let (_, left) = moved_edge(a, b, curve.distance)
+    let (_, right) = moved_edge(a, b, -curve.distance)
+    match curve.style.cap {
+        .Flat => {
+            curve.put(left)
+            curve.put(right)
+        }
+        .Round => {
+            let angle = std.f64.atan2(b.y - a.y, b.x - a.x)
+            curve.put(left)
+            curve.arc(b, angle + HALF_PI, angle - HALF_PI, false)
+            curve.put(right)
+        }
+        .Square => {
+            let angle = std.f64.atan2(b.y - a.y, b.x - a.x)
+            let x = curve.distance * snapped(std.f64.cos(angle))
+            let y = curve.distance * snapped(std.f64.sin(angle))
+            curve.put(Point { x: left.x + x, y: left.y + y })
+            curve.put(Point { x: right.x + x, y: right.y + y })
+        }
+    }
+}
+
+priv fn Curve.around_point(mut curve: Curve, p: Point) {
+    let distance = curve.distance
+    match curve.style.cap {
+        .Flat => {}
+        .Round => {
+            curve.put(Point { x: p.x + distance, y: p.y })
+            curve.arc(p, 0.0, 2.0 * PI, false)
+            curve.close()
+        }
+        .Square => {
+            curve.put(Point { x: p.x + distance, y: p.y + distance })
+            curve.put(Point { x: p.x + distance, y: p.y - distance })
+            curve.put(Point { x: p.x - distance, y: p.y - distance })
+            curve.put(Point { x: p.x - distance, y: p.y + distance })
+            curve.close()
+        }
+    }
+}
+
+/// The points of a line without corners that are concave on the side of the curve, the left one if `turn` is 1,
+/// and shallower than `depth`: again and again, until none is left. The first edge stays, for the cap at its start.
+priv fn without_shallow(line: [Point], depth: f64, turn: i32) -> Vec<Point> {
+    let kept: Vec<u64> = [i for i in 0..line.len()]
+    while true {
+        let left: Vec<u64> = [kept[0]]
+        let i: u64 = 1
+        while i < kept.len() {
+            left.push(kept[i])
+            let is_gone = i + 2 < kept.len() && is_shallow(line, kept[i], kept[i + 1], kept[i + 2], depth, turn)
+            i += if is_gone { 2 } else { 1 }
+        }
+        if left.len() == kept.len() { break }
+        std.mem.swap(mut kept, mut left)
+    }
+    [line[i] for i in kept]
+}
+
+/// So many of the points left out before are looked at, to not drift away from them step by step.
+const SHALLOW_SAMPLES: u64 = 10
+
+@inline
+priv fn is_shallow(line: [Point], before: u64, at: u64, after: u64, depth: f64, turn: i32) -> bool {
+    let p = line[at]
+    let from = line[before]
+    if distance_of(p, from) >= depth { return false }
+    if orientation(from, p, line[after]) != turn { return false }
+    if segment_distance(p, from, line[after]) >= depth { return false }
+    let step = (after - before) / SHALLOW_SAMPLES
+    if step == 0 { step = 1 }
+    let i = before + step
+    while i < after {
+        if segment_distance(p, from, line[i]) >= depth { return false }
+        i += step
+    }
+    true
+}
+
+/// Around a whole line.
+priv fn Curve.around_line(mut curve: Curve, line: [Point]) {
+    let depth = curve.distance * SHALLOW_MAX
+    let left = without_shallow(line, depth, 1)
+    let last = left.len() - 1
+    curve.start(left[0], left[1], 1.0)
+    for i in 2..last + 1 { curve.go_on(left[i], true) }
+    curve.finish()
+    curve.cap(left[last - 1], left[last])
+    let right = without_shallow(line, depth, -1)
+    last = right.len() - 1
+    curve.start(right[last], right[last - 1], 1.0)
+    for i in 2..last + 1 { curve.go_on(right[last - i], true) }
+    curve.finish()
+    curve.cap(right[1], right[0])
+    curve.close()
+}
+
+priv fn Curve.finish(mut curve: Curve) {
+    let to = curve.next_to
+    curve.put(to)
+}
+
+/// Along one side of a line and back along the line itself.
+priv fn Curve.beside_line(mut curve: Curve, line: [Point], is_right: bool) {
+    if is_right {
+        for p in line { curve.put(p) }
+    } else {
+        for i in 0..line.len() { curve.put(line[line.len() - 1 - i]) }
+    }
+    curve.beside(line, is_right)
+    curve.close()
+}
+
+/// Along one side of a line: the left one forwards, or the right one backwards.
+priv fn Curve.beside(mut curve: Curve, line: [Point], is_right: bool) {
+    let side = without_shallow(line, curve.distance * SHALLOW_MAX, if is_right { -1 } else { 1 })
+    let last = side.len() - 1
+    if is_right { for i in 0..(last + 1) / 2 { side.swap(i, last - i) } }
+    curve.start(side[0], side[1], 1.0)
+    let from = curve.next_from
+    curve.put(from)
+    for i in 2..last + 1 { curve.go_on(side[i], true) }
+    curve.finish()
+}
+
+/// Around a ring, on its left or right side.
+priv fn Curve.along_ring(mut curve: Curve, ring: [Point], is_left: bool) {
+    let side = without_shallow(ring, curve.distance * SHALLOW_MAX, if is_left { 1 } else { -1 })
+    let last = side.len() - 1
+    if last < 2 { return }
+    curve.start(side[last - 1], side[0], if is_left { 1.0 } else { -1.0 })
+    for i in 1..last + 1 { curve.go_on(side[i], i != 1) }
+    curve.close()
+}
+
+/// Rings with at most so many points are looked at closely, for a curve that turned inside out.
+const RING_SMALL_MAX: u64 = 8
+
+/// Whether all of a curve is nearer to its ring than it was drawn: a ring that was too small for it.
+priv fn is_inside_out(ring: [Point], curve: [Point], distance: f64) -> bool {
+    if ring.len() <= 3 || ring.len() > RING_SMALL_MAX || curve.len() > 4 * ring.len() { return false }
+    for i in 0..curve.len() {
+        let p = curve[i]
+        let q = curve[(i + 1) % curve.len()]
+        if distance_to_ring(ring, p) > 0.99 * distance { return false }
+        if distance_to_ring(ring, Point { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 }) > 0.99 * distance { return false }
+    }
+    true
+}
+
+priv fn distance_to_ring(ring: [Point], p: Point) -> f64 {
+    let least = std.f64.INFINITY
+    for i in 1..ring.len() { least = lesser(least, segment_distance(p, ring[i - 1], ring[i])) }
+    least
+}
+
+/// Whether nothing of what is in a ring is farther from it than the distance, as far as is easily seen.
+priv fn is_worn_away(ring: [Point], distance: f64) -> bool {
+    if ring.len() < 4 { return true }
+    if ring.len() == 4 {
+        // For a triangle, the radius of the circle in it tells.
+        let a = distance_of(ring[1], ring[2])
+        let b = distance_of(ring[2], ring[0])
+        let c = distance_of(ring[0], ring[1])
+        let around = a + b + c
+        let center = Point { x: (a * ring[0].x + b * ring[1].x + c * ring[2].x) / around, y: (a * ring[0].y + b * ring[1].y + c * ring[2].y) / around }
+        return segment_distance(center, ring[0], ring[1]) < distance
+    }
+    let bounds = box_of_points(ring, 0, ring.len() - 1)
+    2.0 * distance > lesser(bounds.max_x - bounds.min_x, bounds.max_y - bounds.min_y)
+}
+
+/// Whether a ring runs counterclockwise around most of its area, which has an answer for tangled rings too.
+priv fn goes_around_left(ring: [Point]) -> bool { doubled_area(ring) > 0.0 }
+
+/// Twice the area of a ring, negative if it runs clockwise.
+priv fn doubled_area(ring: [Point]) -> f64 {
+    let origin = ring[0]
+    let doubled = 0.0
+    for i in 1..ring.len() {
+        doubled += (ring[i - 1].x - origin.x) * (ring[i].y - origin.y) - (ring[i].x - origin.x) * (ring[i - 1].y - origin.y)
+    }
+    doubled
+}
+
+priv struct Buffer {
+    style: BufferStyle
+    strands: Strands
+    clean: Vec<Point>
+}
+
+/// Add the points of a curve that has more of the result on its left, or on its right.
+priv fn Buffer.add_curve(mut buffer: Buffer, curve: Curve, is_left: bool) {
+    if curve.points.len() < 2 { return }
+    buffer.strands.add(curve.points, true, Weight { a: if is_left { 1 } else { -1 }, b: 0, lines: 0 })
+}
+
+/// Take the points without repeats.
+priv fn Buffer.set_clean(mut buffer: Buffer, part: [Point]) {
+    buffer.clean.clear()
+    for p in part { if buffer.clean.len() == 0 || buffer.clean[buffer.clean.len() - 1] != p { buffer.clean.push(p) } }
+}
+
+/// Add the curve beside the clean ring, on the side that is left if it runs clockwise.
+priv fn Buffer.add_ring(mut buffer: Buffer, distance: f64, is_left: bool, inside_is_left: bool) {
+    let ring: [Point] = buffer.clean
+    if distance == 0.0 && ring.len() < 4 { return }
+    let left = is_left
+    let weight_left = inside_is_left
+    if ring.len() >= 4 && goes_around_left(ring) {
+        left = !left
+        weight_left = !weight_left
+    }
+    let curve = Curve.new(buffer.style, distance)
+    if ring.len() == 1 {
+        curve.around_point(ring[0])
+    } else if distance == 0.0 {
+        for p in ring { curve.points.push(p) }
+    } else if ring.len() < 3 {
+        curve.around_line(ring)
+    } else {
+        curve.along_ring(ring, left)
+        if is_inside_out(ring, curve.points, distance) { return }
+    }
+    buffer.add_curve(curve, weight_left)
+}
+
+priv fn Buffer.add_line(mut buffer: Buffer, distance: f64) {
+    let line: [Point] = buffer.clean
+    let is_ring = line.len() > 3 && line[0] == line[line.len() - 1]
+    if is_ring && !buffer.style.is_single_sided {
+        buffer.add_ring(distance, true, false)
+        buffer.add_ring(distance, false, true)
+        return
+    }
+    let curve = Curve.new(buffer.style, distance.abs())
+    if line.len() < 2 {
+        curve.around_point(line[0])
+    } else if buffer.style.is_single_sided {
+        curve.beside_line(line, distance < 0.0)
+    } else {
+        curve.around_line(line)
+    }
+    buffer.add_curve(curve, false)
+}
+
+pub fn buffer(shape: Shape, distance: f64, style: BufferStyle, mut parts: Parts) -> Outcome {
+    let buffer = Buffer { style: style, strands: Strands.new(), clean: [] }
+    if distance > 0.0 {
+        for p in shape.dots {
+            let curve = Curve.new(style, distance)
+            curve.around_point(p)
+            buffer.add_curve(curve, false)
+        }
+    }
+    if distance > 0.0 || (distance < 0.0 && style.is_single_sided) {
+        let (first, end) = shape.lines.ring_range()
+        for line in first..end {
+            buffer.set_clean(shape.lines.points[shape.lines.rings[line]..shape.lines.rings[line + 1]])
+            buffer.add_line(distance)
+        }
+    }
+    // On a single side, polygons get only what is between their rings and the curves.
+    let is_band = style.is_single_sided && distance != 0.0
+    let is_band_inside = is_band && distance < 0.0
+    let areas = shape.areas
+    for polygon in 1..areas.polygons.len() {
+        for ring in areas.polygons[polygon - 1]..areas.polygons[polygon] {
+            buffer.set_clean(areas.points[areas.rings[ring]..areas.rings[ring + 1]])
+            if ring == areas.polygons[polygon - 1] {
+                if distance < 0.0 && is_worn_away(buffer.clean, -distance) { break }
+                if distance <= 0.0 && buffer.clean.len() < 3 { break }
+                buffer.add_ring(distance.abs(), distance >= 0.0, is_band_inside)
+                if is_band { buffer.add_ring(0.0, true, !is_band_inside) }
+            } else {
+                if distance > 0.0 && is_worn_away(buffer.clean, distance) { continue }
+                buffer.add_ring(distance.abs(), distance < 0.0, !is_band_inside)
+                if is_band { buffer.add_ring(0.0, true, is_band_inside) }
+            }
+        }
+    }
+    buffer.finish(mut parts)
+}
+
+/// The areas that the curves go around.
+priv fn Buffer.finish(mut buffer: Buffer, mut parts: Parts) -> Outcome {
+    let graph = Graph.new(buffer.strands, Network { nodes: [], list: [], whole_rings: [] })
+    let outcome = settle(mut buffer.strands, mut graph, true)
+    if outcome != .Done { return outcome }
+    graph.take(buffer.strands, .Union, true, mut parts)
+}
+
+/// Parts of a buffer's border this near to the curve beside a line, in distances, are on it.
+const MATCH_GAP: f64 = 1e-4
+
+/// A piece of a ring that lies along a curve.
+@derive(Copy)
+priv struct Along {
+    /// Where on the curve it starts, in edges.
+    place: f64
+    ring: u64
+    first: u64
+    end: u64
+}
+
+/// The lines at the distance from a line, on its left, or on its right for a negative distance, without what is
+/// nearer to another part of the line. They run the way of the line.
+pub fn offset_curve(line: [Point], distance: f64, style: BufferStyle, mut parts: Parts) -> Outcome {
+    let buffer = Buffer { style: style, strands: Strands.new(), clean: [] }
+    buffer.set_clean(line)
+    if buffer.clean.len() < 2 || distance == 0.0 { return .Done }
+    let is_right = distance < 0.0
+    if buffer.clean.len() == 2 {
+        let (from, to) = moved_edge(buffer.clean[0], buffer.clean[1], distance)
+        parts.line_points.push(from)
+        parts.line_points.push(to)
+        parts.lines.push(parts.line_points.len())
+        return .Done
+    }
+    let curve = Curve.new(style, distance.abs())
+    curve.beside(buffer.clean, is_right)
+    if is_right { curve.points.reverse() }
+    if curve.points.len() < 2 { return .Done }
+    buffer.add_line(distance.abs())
+    let around = Parts.new()
+    let outcome = buffer.finish(mut around)
+    if outcome != .Done { return outcome }
+    let areas = around.areas
+    let widest = areas.widest_polygon()
+    if widest is .Some(polygon) {
+        // The left of the line is where shells run along it.
+        if is_right {
+            for ring in areas.polygons[polygon]..areas.polygons[polygon + 1] {
+                let start = areas.rings[ring]
+                let last = areas.rings[ring + 1] - 1
+                for i in 0..(last - start + 1) / 2 { areas.points.swap(start + i, last - i) }
+            }
+        }
+        let found: Vec<Along> = []
+        for ring in areas.polygons[polygon]..areas.polygons[polygon + 1] {
+            find_along(areas.points[areas.rings[ring]..areas.rings[ring + 1]], ring, curve.points, distance.abs() * MATCH_GAP, mut found)
+        }
+        found.sort_by({ (a: Along, b: Along) -> Ordering => if a.place < b.place { .Less } else if a.place > b.place { .Greater } else { .Equal } })
+        for piece in found {
+            let start = areas.rings[piece.ring]
+            let count = areas.rings[piece.ring + 1] - start - 1
+            let length = if piece.end < piece.first { count - piece.first + piece.end } else { piece.end - piece.first }
+            // A piece that ends where it starts goes all the way around.
+            if length == 0 { length = count }
+            for i in 0..length + 1 { parts.line_points.push(areas.points[start + (piece.first + i) % count]) }
+            parts.lines.push(parts.line_points.len())
+        }
+    }
+    .Done
+}
+
+/// Where edge i of a ring is on a curve, or -1.
+priv fn places_on(ring: [Point], curve: [Point], gap: f64) -> Vec<f64> {
+    let count = ring.len() - 1
+    let places = Vec.filled<f64>(count, -1.0)
+    let leaves = [box_of_segment(ring[i], ring[i + 1]) for i in 0..count]
+    let boxes = Vec.filled<Box>(box_tree_size(count), BOX_EMPTY)
+    let items = Vec.filled<u64>(count, 0)
+    box_tree_build(leaves, [i for i in 0..count], mut boxes, mut items)
+    let tree = BoxTree.view_of(boxes, items)
+    for i in 1..curve.len() {
+        let from = curve[i - 1]
+        let to = curve[i]
+        let near = box_of_segment(from, to)
+        near.min_x -= gap
+        near.min_y -= gap
+        near.max_x += gap
+        near.max_y += gap
+        let cursor = tree.cursor(near)
+        while true {
+            let leaf = tree.next(mut cursor)
+            if leaf == count { break }
+            let edge = tree.items[leaf]
+            if segment_distance(ring[edge], from, to) > gap || segment_distance(ring[edge + 1], from, to) > gap { continue }
+            let dx = to.x - from.x
+            let dy = to.y - from.y
+            let along = ((ring[edge].x - from.x) * dx + (ring[edge].y - from.y) * dy) / (dx * dx + dy * dy)
+            places[edge] = (i - 1).to_f64() + (if along < 0.0 { 0.0 } else if along > 1.0 { 1.0 } else { along })
+        }
+    }
+    places
+}
+
+/// Add the pieces of a ring that lie along a curve.
+priv fn find_along(ring: [Point], number: u64, curve: [Point], gap: f64, mut found: Vec<Along>) {
+    let places = places_on(ring, curve, gap)
+    let count = places.len()
+    let first = count
+    for i in 0..count { if places[i] >= 0.0 && (first == count || places[i] < places[first]) { first = i } }
+    if first == count { return }
+    let i: u64 = 0
+    while i < count {
+        let at = (first + i) % count
+        if places[at] < 0.0 {
+            i += 1
+            continue
+        }
+        let length: u64 = 1
+        while i + length < count && places[(first + i + length) % count] >= 0.0 { length += 1 }
+        found.push(Along { place: places[at], ring: number, first: at, end: (at + length) % count })
+        i += length
+    }
+}
+
+/// The polygon with the most area.
+priv fn Clipped.widest_polygon(areas: Clipped) -> Option<u64> {
+    let widest: Option<u64> = .None
+    let most = 0.0
+    for polygon in 1..areas.polygons.len() {
+        let doubled = 0.0
+        for ring in areas.polygons[polygon - 1]..areas.polygons[polygon] {
+            // Holes run the other way and so are taken off.
+            doubled -= doubled_area(areas.points[areas.rings[ring]..areas.rings[ring + 1]])
+        }
+        if doubled > most {
+            most = doubled
+            widest = .Some(polygon - 1)
+        }
+    }
+    widest
+}

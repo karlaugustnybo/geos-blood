@@ -413,10 +413,10 @@ pub fn BoxTree.nearest_item(tree: BoxTree, query: Box, distance_to: (u64) -> f64
         for child in start..end {
             let gap = std.f64.sqrt(box_gap_square(tree.boxes[child], query))
             if gap >= least { continue }
-            // The nearest one last, for that is the next one taken.
+            // The nearest one last, for that is the next one taken. Of equals the first is taken first.
             nodes.push(TreeNode { gap: gap, level: level, index: child - tree.level_starts[level] })
             let at = nodes.len() - 1
-            while at > kept && nodes[at - 1].gap < gap { nodes.swap(at - 1, at); at -= 1 }
+            while at > kept && nodes[at - 1].gap <= gap { nodes.swap(at - 1, at); at -= 1 }
         }
     }
     nearest

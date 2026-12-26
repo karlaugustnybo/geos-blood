@@ -555,3 +555,50 @@ pub fn edges_at(
     }
     1 + count
 }
+
+/// Everything within a distance. Answers as `geos_overlay` does.
+@export("geos_buffer")
+pub fn buffer(
+    dot_points: [geometry.Point], dot_rings: [u64], dot_polygons: [u64], dot_boxes: [geometry.Box], dot_items: [u64],
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box],
+    distance: f64, quarter: u64, cap: u32, join: u32, mitre_limit: f64, is_single_sided: u32, to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    let shape = geometry.Shape.new(
+        dot_points, geometry.BoxTree.view_of(dot_boxes, dot_items)
+        geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+        geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items), bounds[0]
+    )
+    let style = style_of(quarter, cap, join, mitre_limit, is_single_sided)
+    if geometry.buffer(shape, distance, style, mut parts) != .Done { return 2 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+priv fn style_of(quarter: u64, cap: u32, join: u32, mitre_limit: f64, is_single_sided: u32) -> geometry.BufferStyle {
+    geometry.BufferStyle {
+        quarter: quarter
+        cap: match cap {
+            1 => geometry.Cap.Round
+            2 => geometry.Cap.Flat
+            _ => geometry.Cap.Square
+        }
+        join: match join {
+            1 => geometry.Join.Round
+            2 => geometry.Join.Mitre
+            _ => geometry.Join.Bevel
+        }
+        mitre_limit: mitre_limit, is_single_sided: is_single_sided != 0
+    }
+}
+
+/// The lines beside a line. Answers as `geos_overlay` does.
+@export("geos_offset_curve")
+pub fn offset_curve(line: [geometry.Point], distance: f64, quarter: u64, join: u32, mitre_limit: f64, to: u64) -> u64 {
+    let parts = geometry.Parts.new()
+    if geometry.offset_curve(line, distance, style_of(quarter, 1, join, mitre_limit, 0), mut parts) != .Done { return 2 }
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}

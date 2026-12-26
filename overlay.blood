@@ -354,14 +354,15 @@ const TOLERANCE_SLACKS: f64 = 8.0
 const TOLERANCE_GROWTH: f64 = 16.0
 
 /// Cut everything where it meets, and work out the sides. `.Unsettled` if rounding keeps moving things across.
-pub fn settle(mut strands: Strands, mut graph: Graph) -> Outcome {
+/// Places may be less than outside only if `allows_negative`.
+pub fn settle(mut strands: Strands, mut graph: Graph, allows_negative: bool) -> Outcome {
     let index = StrandIndex.new(strands, 0.0)
     let no_spots = Spots.new(0.0)
     let cuts = find_cuts(strands, index, 0.0, mut no_spots)
     graph = Graph.new(strands, cut_strands(strands, cuts))
     if !cuts.is_rounded || !cuts.is_risky {
         graph.find_depths(strands, index)
-        if !graph.is_broken { return if graph.has_negative(strands) { .NotValid } else { .Done } }
+        if !graph.is_broken { return if !allows_negative && graph.has_negative(strands) { .NotValid } else { .Done } }
     }
     let tolerance = TOLERANCE_SLACKS * index.slack
     for _ in 0..TOLERANCES_MAX {
@@ -618,7 +619,7 @@ pub fn overlay(a_lines: Area, a_areas: Area, b_lines: Area, b_areas: Area, opera
     strands.add_shape(a_lines, a_areas, false)
     strands.add_shape(b_lines, b_areas, true)
     let graph = Graph.new(strands, Network { nodes: [], list: [], whole_rings: [] })
-    let outcome = settle(mut strands, mut graph)
+    let outcome = settle(mut strands, mut graph, false)
     if outcome != .Done { return outcome }
     let has_two = (a_lines.points.len() > 0 || a_areas.points.len() > 0) && (b_lines.points.len() > 0 || b_areas.points.len() > 0)
     let only_areas = a_lines.points.len() == 0 && b_lines.points.len() == 0 && (operation != .Intersection || !has_two)
