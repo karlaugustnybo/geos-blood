@@ -72,6 +72,7 @@ static Geom *answer(H h, const Geom *g, Geom *made) {
 }
 
 API Geom *GEOSConvexHull_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     Corners c = corners_of(h, g, false);
     if (!c.points) return NULL;
     Geom *hull = answer(h, g, outline(c.points, c.count));
@@ -80,6 +81,7 @@ API Geom *GEOSConvexHull_r(H h, const Geom *g) {
 }
 
 API Geom *GEOSMinimumRotatedRectangle_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     if (is_empty(g)) return answer(h, g, empty_new(POLYGON));
     Corners c = corners_of(h, g, true);
     if (!c.points) return NULL;
@@ -91,6 +93,7 @@ API Geom *GEOSMinimumRotatedRectangle_r(H h, const Geom *g) {
 }
 
 API Geom *GEOSMinimumWidth_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     if (is_empty(g)) return answer(h, g, empty_new(LINE));
     Corners c = corners_of(h, g, false);
     if (!c.points) return NULL;
@@ -103,6 +106,7 @@ API Geom *GEOSMinimumWidth_r(H h, const Geom *g) {
 enum { CIRCLE_QUARTER = 8 };
 
 API Geom *GEOSMinimumBoundingCircle_r(H h, const Geom *g, double *radius, Geom **center) {
+    NO_CURVES(h, g, NULL);
     if (radius) *radius = 0;
     if (center) *center = NULL;
     if (is_empty(g)) {
@@ -130,6 +134,7 @@ API Geom *GEOSMinimumBoundingCircle_r(H h, const Geom *g, double *radius, Geom *
 }
 
 API int GEOSMinimumClearance_r(H h, const Geom *g, double *distance) {
+    NO_CURVES(h, g, 0);
     Point ends[2];
     uint64_t found = is_empty(g) ? 2 : geos_clearance(SHAPE(shape_with_dots(g)), ends, 2);
     if (!found) { trapped(h); return 2; }
@@ -138,6 +143,7 @@ API int GEOSMinimumClearance_r(H h, const Geom *g, double *distance) {
     return 0;
 }
 API Geom *GEOSMinimumClearanceLine_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     Point ends[2];
     uint64_t found = is_empty(g) ? 2 : geos_clearance(SHAPE(shape_with_dots(g)), ends, 2);
     if (!found) { trapped(h); return NULL; }
@@ -145,6 +151,7 @@ API Geom *GEOSMinimumClearanceLine_r(H h, const Geom *g) {
 }
 
 API Geom *GEOSPointOnSurface_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     if (is_empty(g)) return answer(h, g, empty_new(POINT));
     if (g->type == POINT) return geom_clone(g);
     const Shape *shape = shape_with_dots(g);
@@ -155,6 +162,7 @@ API Geom *GEOSPointOnSurface_r(H h, const Geom *g) {
 }
 
 API Geom *GEOSMaximumInscribedCircle_r(H h, const Geom *g, double tolerance) {
+    NO_CURVES(h, g, NULL);
     if (g->type != POLYGON && g->type != MULTIPOLYGON) {
         fail(h, g->type == COLLECTION ? "IllegalArgumentException: Operation not supported by GeometryCollection\n"
             : "IllegalArgumentException: Input must be a Polygon or MultiPolygon");
@@ -169,6 +177,7 @@ API Geom *GEOSMaximumInscribedCircle_r(H h, const Geom *g, double tolerance) {
 }
 
 API Geom *GEOSLargestEmptyCircle_r(H h, const Geom *g, const Geom *boundary, double tolerance) {
+    NO_CURVES(h, g, NULL); NO_CURVES(h, boundary, NULL);
     if (is_empty(g)) { fail(h, "IllegalArgumentException: Empty obstacles geometry is not supported"); return NULL; }
     const Shape *shape = shape_with_dots(g);
     if (!shape->finite) { fail(h, "IllegalArgumentException: Input has coordinates that are not finite"); return NULL; }

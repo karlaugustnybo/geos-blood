@@ -7,6 +7,7 @@ double geos_length(LAYER_TYPES);
 void geos_centroid(SHAPE_TYPES, double *, size_t);
 
 API int GEOSArea_r(H h, const Geom *g, double *answer) {
+    if (g->curved) return curved_area(h, g, answer);
     // A shape is worth making for what several algorithms use; one polygon needs none for its area.
     if (g->type == POLYGON && g->count && g->parts == 1) {
         *answer = geos_area(g->xy, g->count, g->offsets, 2, g->one, 2, NULL, 0, NULL, 0);
@@ -17,6 +18,7 @@ API int GEOSArea_r(H h, const Geom *g, double *answer) {
 }
 
 API int GEOSLength_r(H h, const Geom *g, double *answer) {
+    if (g->curved) return curved_length(h, g, answer);
     if (g->type == LINE || g->type == RING) {
         *answer = g->count ? geos_length(g->xy, g->count, g->span, 2, g->one, 2, NULL, 0, NULL, 0) : 0;
         return !trapped(h);
@@ -31,6 +33,7 @@ API int GEOSGeomGetLength_r(H h, const Geom *g, double *answer) {
 }
 
 API Geom *GEOSGetCentroid_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     const Shape *shape = shape_of(g);
     if (shape->dimension < 0) { Geom *none = empty_new(POINT); none->srid = g->srid; return none; }
     Geom *point = leaf_new(POINT, 1, false, false);

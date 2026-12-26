@@ -321,8 +321,9 @@ API int GEOSMakeValidParams_setMethod_r(H h, GEOSMakeValidParams *params, int me
     return 1;
 }
 API Geom *GEOSMakeValidWithParams_r(H h, const Geom *g, const GEOSMakeValidParams *params) {
+    NO_CURVES(h, g, NULL);
     Geom *result = repaired(h, g, params);
     if (result) result->srid = g->srid;
     return result;
 }
-API Geom *GEOSMakeValid_r(H h, const Geom *g) { return GEOSMakeValidWithParams_r(h, g, &(GEOSMakeValidParams){ ALL_LINES, 0 }); }
+API Geom *GEOSMakeValid_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return GEOSMakeValidWithParams_r(h, g, &(GEOSMakeValidParams){ ALL_LINES, 0 }); }

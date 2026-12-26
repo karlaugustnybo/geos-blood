@@ -71,6 +71,7 @@ static bool is_polygonal(H h, const Geom *g) {
 }
 
 API Geom *GEOSCoverageSimplifyVW_r(H h, const Geom *g, double tolerance, int keeps_border) {
+    NO_CURVES(h, g, NULL);
     if (!is_polygonal(h, g)) return NULL;
     if (!(tolerance >= 0)) { fail(h, "IllegalArgumentException: Tolerance must be non-negative"); return NULL; }
     size_t count = point_count(g);
@@ -131,6 +132,7 @@ static void cover_free(Cover *c) { free(c->points); free(c->rings); free(c->poly
 
 /// 1 if valid, 0 if not, and 2 for an error.
 API int GEOSCoverageIsValid_r(H h, const Geom *g, double gap, Geom **wrong) {
+    NO_CURVES(h, g, 2);
     if (wrong) *wrong = NULL;
     if (!is_finite(g)) { fail(h, "IllegalArgumentException: Coordinates must be finite"); return 2; }
     Cover cover = cover_of(g);
@@ -187,6 +189,7 @@ API int GEOSCoverageCleanParams_setOverlapMergeStrategy_r(H h, GEOSCoverageClean
 #define SNAP_SHARE 1e-8
 
 API Geom *GEOSCoverageCleanWithParams_r(H h, const Geom *g, const GEOSCoverageCleanParams *params) {
+    NO_CURVES(h, g, NULL);
     if (!is_polygonal(h, g)) return NULL;
     if (!is_finite(g)) { fail(h, "IllegalArgumentException: Coordinates must be finite"); return NULL; }
     Cover cover = cover_of(g);
@@ -218,5 +221,6 @@ API Geom *GEOSCoverageCleanWithParams_r(H h, const Geom *g, const GEOSCoverageCl
     return result;
 }
 API Geom *GEOSCoverageClean_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     return GEOSCoverageCleanWithParams_r(h, g, &(GEOSCoverageCleanParams){ .snap = -1 });
 }

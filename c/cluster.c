@@ -139,6 +139,7 @@ GEOSClusterInfo *cluster_touching(H h, const Geom *g) { return cluster(h, g, TOU
 /// The parts with enough others near them, themselves counted, make the clusters. Others that are near such a part
 /// are in the first cluster that has one.
 API GEOSClusterInfo *GEOSClusterDBSCAN_r(H h, const Geom *g, double reach, unsigned least) {
+    NO_CURVES(h, g, NULL);
     Geom *child;
     Geom all = as_collection(g, &child);
     Search s = search_new(h, &all, WITHIN, reach);
@@ -172,10 +173,10 @@ API GEOSClusterInfo *GEOSClusterDBSCAN_r(H h, const Geom *g, double reach, unsig
     return info;
 }
 
-API GEOSClusterInfo *GEOSClusterGeometryDistance_r(H h, const Geom *g, double reach) { return cluster(h, g, WITHIN, reach); }
-API GEOSClusterInfo *GEOSClusterGeometryIntersects_r(H h, const Geom *g) { return cluster(h, g, TOUCHING, 0); }
-API GEOSClusterInfo *GEOSClusterEnvelopeDistance_r(H h, const Geom *g, double reach) { return cluster(h, g, BOXES_WITHIN, reach); }
-API GEOSClusterInfo *GEOSClusterEnvelopeIntersects_r(H h, const Geom *g) { return cluster(h, g, BOXES_TOUCHING, 0); }
+API GEOSClusterInfo *GEOSClusterGeometryDistance_r(H h, const Geom *g, double reach) { NO_CURVES(h, g, NULL); return cluster(h, g, WITHIN, reach); }
+API GEOSClusterInfo *GEOSClusterGeometryIntersects_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return cluster(h, g, TOUCHING, 0); }
+API GEOSClusterInfo *GEOSClusterEnvelopeDistance_r(H h, const Geom *g, double reach) { NO_CURVES(h, g, NULL); return cluster(h, g, BOXES_WITHIN, reach); }
+API GEOSClusterInfo *GEOSClusterEnvelopeIntersects_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return cluster(h, g, BOXES_TOUCHING, 0); }
 
 API size_t GEOSClusterInfo_getNumClusters_r(H h, const GEOSClusterInfo *info) { (void)h; return info->count; }
 API size_t GEOSClusterInfo_getClusterSize_r(H h, const GEOSClusterInfo *info, size_t i) { (void)h; return info->starts[i + 1] - info->starts[i]; }

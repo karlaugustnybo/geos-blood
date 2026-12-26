@@ -13,7 +13,7 @@
 
 #define API __attribute__((visibility("default")))
 
-enum { POINT, LINE, RING, POLYGON, MULTIPOINT, MULTILINE, MULTIPOLYGON, COLLECTION, SEQUENCE = -1 };
+enum { POINT, LINE, RING, POLYGON, MULTIPOINT, MULTILINE, MULTIPOLYGON, COLLECTION, ARCS, COMPOUND, CURVEPOLYGON, MULTICURVE, MULTISURFACE, SEQUENCE = -1 };
 
 typedef struct { double min_x, min_y, max_x, max_y; } Box;
 typedef struct { double x, y; } Point;
@@ -49,6 +49,7 @@ struct GEOSGeom_t {
     int32_t type;
     int32_t srid;
     bool has_z, has_m;
+    bool curved;          ///< Has arcs, or a type that may have them. Those are kept, read and written, and no more.
     bool is_view;         ///< A ring within its polygon, which owns the memory.
     double grid;
     void *user;
@@ -106,10 +107,21 @@ double *pour_points(const Geom *g, double *to);
 const Shape *shape_of(const Geom *g);
 /// The same, with a tree over the points if there are many.
 const Shape *shape_with_dots(const Geom *g);
-static inline bool is_collection(const Geom *g) { return g->type >= MULTIPOINT; }
+static inline bool is_collection_type(int type) { return type >= MULTIPOINT && type != ARCS; }
+/// Whether a geometry has its parts as children.
+static inline bool is_collection(const Geom *g) { return is_collection_type(g->type); }
 static inline bool boxes_meet(Box a, Box b) {
     return a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y;
 }
+
+API int GEOSArea_r(H h, const Geom *g, double *answer);
+API int GEOSLength_r(H h, const Geom *g, double *answer);
+/// The area and length of a geometry with curves, which are false if they fail.
+bool curved_area(H h, const Geom *g, double *area);
+bool curved_length(H h, const Geom *g, double *length);
+/// Always false, after it said that curves are not for algorithms.
+bool refuse_curves(H h);
+#define NO_CURVES(h, g, otherwise) do { if ((g) && (g)->curved && !refuse_curves(h)) return otherwise; } while (0)
 
 /// Geometries that an algorithm answers, one after another.
 typedef struct { Geom **items; uint32_t count, room; int srid; bool failed; } Bag;

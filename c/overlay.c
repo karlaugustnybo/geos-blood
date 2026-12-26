@@ -189,16 +189,17 @@ static Geom *overlay_on(H h, const Geom *a, const Geom *b, int operation, double
     return overlay(h, a, b, operation, step_for(grid, a));
 }
 
-API Geom *GEOSIntersection_r(H h, const Geom *a, const Geom *b) { return overlay(h, a, b, INTERSECTION, a->grid); }
-API Geom *GEOSUnion_r(H h, const Geom *a, const Geom *b) { return overlay(h, a, b, UNION, a->grid); }
-API Geom *GEOSDifference_r(H h, const Geom *a, const Geom *b) { return overlay(h, a, b, DIFFERENCE, a->grid); }
-API Geom *GEOSSymDifference_r(H h, const Geom *a, const Geom *b) { return overlay(h, a, b, EITHER, a->grid); }
-API Geom *GEOSIntersectionPrec_r(H h, const Geom *a, const Geom *b, double grid) { return overlay_on(h, a, b, INTERSECTION, grid); }
-API Geom *GEOSUnionPrec_r(H h, const Geom *a, const Geom *b, double grid) { return overlay_on(h, a, b, UNION, grid); }
-API Geom *GEOSDifferencePrec_r(H h, const Geom *a, const Geom *b, double grid) { return overlay_on(h, a, b, DIFFERENCE, grid); }
-API Geom *GEOSSymDifferencePrec_r(H h, const Geom *a, const Geom *b, double grid) { return overlay_on(h, a, b, EITHER, grid); }
+API Geom *GEOSIntersection_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay(h, a, b, INTERSECTION, a->grid); }
+API Geom *GEOSUnion_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay(h, a, b, UNION, a->grid); }
+API Geom *GEOSDifference_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay(h, a, b, DIFFERENCE, a->grid); }
+API Geom *GEOSSymDifference_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay(h, a, b, EITHER, a->grid); }
+API Geom *GEOSIntersectionPrec_r(H h, const Geom *a, const Geom *b, double grid) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay_on(h, a, b, INTERSECTION, grid); }
+API Geom *GEOSUnionPrec_r(H h, const Geom *a, const Geom *b, double grid) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay_on(h, a, b, UNION, grid); }
+API Geom *GEOSDifferencePrec_r(H h, const Geom *a, const Geom *b, double grid) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay_on(h, a, b, DIFFERENCE, grid); }
+API Geom *GEOSSymDifferencePrec_r(H h, const Geom *a, const Geom *b, double grid) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return overlay_on(h, a, b, EITHER, grid); }
 
 API Geom *GEOSUnaryUnionPrec_r(H h, const Geom *g, double grid) {
+    NO_CURVES(h, g, NULL);
     const Geom *first = g;
     while (is_collection(first) && first->parts) first = first->children[0];
     double own_grid = first->grid;
@@ -216,11 +217,12 @@ API Geom *GEOSUnaryUnionPrec_r(H h, const Geom *g, double grid) {
     set_grid(result, own_grid);
     return result;
 }
-API Geom *GEOSUnaryUnion_r(H h, const Geom *g) { return GEOSUnaryUnionPrec_r(h, g, 0); }
-API Geom *GEOSUnionCascaded_r(H h, const Geom *g) { return GEOSUnaryUnion_r(h, g); }
+API Geom *GEOSUnaryUnion_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return GEOSUnaryUnionPrec_r(h, g, 0); }
+API Geom *GEOSUnionCascaded_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return GEOSUnaryUnion_r(h, g); }
 
 /// Every place on a line that something else meets becomes an end.
 API Geom *GEOSNode_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     if (is_empty(g)) return geom_clone(g);
     Geom *edges = as_lines(g);
     Answer answer = { 0 };

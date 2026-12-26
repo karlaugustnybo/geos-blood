@@ -137,11 +137,18 @@ static void reverse(Geom *s) {
     if (s->z) reverse_numbers(s->z, s->count);
     if (s->m) reverse_numbers(s->m, s->count);
 }
+static void reverse_sections(Geom *g) {
+    if (!is_collection(g)) return;
+    for (uint32_t i = 0; i < g->parts; i++) reverse_sections(g->children[i]);
+    if (g->type != COMPOUND) return;
+    for (uint32_t i = 0, k = g->parts; i + 1 < k--; i++) { Geom *kept = g->children[i]; g->children[i] = g->children[k]; g->children[k] = kept; }
+}
 static void reverse_line(Geom *s) { if (s->type != POINT) reverse(s); }
 API Geom *GEOSReverse_r(H h, const Geom *g) {
     (void)h;
     Geom *copy = geom_clone(g);
     each_sequence(copy, reverse_line);
+    if (copy->curved) reverse_sections(copy);
     return copy;
 }
 
@@ -233,7 +240,7 @@ static void normalize(Geom *g) {
     qsort(g->children, g->parts, sizeof(Geom *), last_first);
 }
 API int GEOSNormalize_r(H h, Geom *g) {
-    (void)h;
+    NO_CURVES(h, g, -1);
     normalize(g);
     geom_changed(g);
     return 0;
@@ -284,6 +291,7 @@ static void add_rings(Bag *bag, const Geom *polygon) {
     if (polygon->count) for (uint32_t r = 0; r < polygon->parts; r++) if (polygon->rings[r].count) bag_add(bag, line_of_ring(&polygon->rings[r]));
 }
 API Geom *GEOSBoundary_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     Geom *made = NULL;
     Bag bag = { 0 };
     switch (g->type) {
@@ -398,7 +406,7 @@ static Geom *without_repeats(H h, const Geom *s, double tolerance) {
     }
     return few;
 }
-API Geom *GEOSRemoveRepeatedPoints_r(H h, const Geom *g, double tolerance) { return remake(h, g, without_repeats, tolerance); }
+API Geom *GEOSRemoveRepeatedPoints_r(H h, const Geom *g, double tolerance) { NO_CURVES(h, g, NULL); return remake(h, g, without_repeats, tolerance); }
 
 enum { PARTS_MAX = 1 << 30 };
 static Geom *densified(H h, const Geom *s, double step) {
@@ -429,6 +437,7 @@ static Geom *densified(H h, const Geom *s, double step) {
     return more;
 }
 API Geom *GEOSDensify_r(H h, const Geom *g, double step) {
+    NO_CURVES(h, g, NULL);
     if (!(step > 0)) { fail(h, ILLEGAL "Tolerance must be positive"); return NULL; }
     if (!is_finite(g)) { fail(h, ILLEGAL "Coordinates must be finite"); return NULL; }
     return remake(h, g, densified, step);

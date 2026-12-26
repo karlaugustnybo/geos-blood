@@ -14,6 +14,7 @@ uint64_t geos_edges_at(LAYER_TYPES, const Box *, size_t, double x, double y, dou
 API Geom *GEOSMakeValid_r(H h, const Geom *g);
 
 API Geom *GEOSClipByRect_r(H h, const Geom *g, double min_x, double min_y, double max_x, double max_y) {
+    NO_CURVES(h, g, NULL);
     if (!(min_x < max_x) || !(min_y < max_y)) { fail(h, "IllegalArgumentException: Clipping rectangle must be non-empty"); return NULL; }
     Box window = { min_x, min_y, max_x, max_y };
     const Shape *shape = shape_of(g);
@@ -115,8 +116,8 @@ static Geom *merge(H h, const Geom *g, bool directed) {
     free(tracks.items);
     return bag_close(&lines, COLLECTION);
 }
-API Geom *GEOSLineMerge_r(H h, const Geom *g) { return merge(h, g, false); }
-API Geom *GEOSLineMergeDirected_r(H h, const Geom *g) { return merge(h, g, true); }
+API Geom *GEOSLineMerge_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return merge(h, g, false); }
+API Geom *GEOSLineMergeDirected_r(H h, const Geom *g) { NO_CURVES(h, g, NULL); return merge(h, g, true); }
 
 static double length_along(const Geom *line, uint32_t end) {
     double length = 0;
@@ -135,6 +136,7 @@ static void put_place(Geom *line, const Geom *from, uint32_t edge, double fracti
 }
 
 API Geom *GEOSLineSubstring_r(H h, const Geom *g, double start, double end) {
+    NO_CURVES(h, g, NULL);
     if (!(start >= 0 && end >= 0)) { fail(h, "IllegalArgumentException: start fraction must be >= 0"); return NULL; }
     if (!(start <= 1 && end <= 1)) { fail(h, "IllegalArgumentException: end fraction must be <= 1"); return NULL; }
     if (g->type != LINE && g->type != RING) { fail(h, "IllegalArgumentException: Input geometry must be linear"); return NULL; }
@@ -264,6 +266,7 @@ static void drop_repeats(Geom *points) {
 }
 
 API Geom *GEOSSnap_r(H h, const Geom *g, const Geom *to, double tolerance) {
+    NO_CURVES(h, g, NULL); NO_CURVES(h, to, NULL);
     Geom *points = leaf_new(LINE, point_total(to), any_z(to), false);
     points->count = 0;
     collect_points(to, points);
@@ -291,6 +294,7 @@ static bool is_lineal(const Geom *g) { return g->type == LINE || g->type == RING
 
 API Geom *GEOSIntersection_r(H, const Geom *, const Geom *);
 API Geom *GEOSSharedPaths_r(H h, const Geom *a, const Geom *b) {
+    NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL);
     if (!is_lineal(a) || !is_lineal(b)) { fail(h, "IllegalArgumentException: Geometry is not lineal"); return NULL; }
     Geom *shared = GEOSIntersection_r(h, a, b);
     if (!shared) return NULL;

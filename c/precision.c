@@ -116,6 +116,7 @@ static Geom *reduce(H h, const Geom *g, double grid, bool keeps) {
 }
 
 API Geom *GEOSGeom_setPrecision_r(H h, const Geom *g, double grid, int flags) {
+    NO_CURVES(h, g, NULL);
     Geom *result;
     if (grid != 0 && !isnan(grid)) {
         if (grid < 0) grid = 1;

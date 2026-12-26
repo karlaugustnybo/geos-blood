@@ -240,6 +240,16 @@ static bool rings_are_right(H h, const Geom *g) {
 
 enum { DEPTH_MAX = 512 };
 
+API Geom *GEOSGeom_createCircularString_r(H h, Geom *s);
+const char *wrong_parts(int type, Geom *const *parts, uint32_t count);
+
+/// Whether a curved type can have these parts. If not, they are gone.
+static bool parts_are_right(H h, int type, Bag *bag) {
+    const char *wrong = wrong_parts(type, bag->items, bag->count);
+    if (wrong) { fail(h, "IllegalArgumentException: %s", wrong); bag_drop(bag); return false; }
+    return true;
+}
+
 static Geom *read_wkb(Bytes *b, int depth) {
     bool ok = true;
     if (b->at >= b->end) { fail(b->h, "ParseException: Unexpected EOF parsing WKB"); return NULL; }
@@ -251,9 +261,8 @@ static Geom *read_wkb(Bytes *b, int depth) {
     type %= 1000;
     bool has_z = (code & 0x80000000u) || iso == 1 || iso == 3, has_m = (code & 0x40000000u) || iso == 2 || iso == 3;
     int32_t srid = code & 0x20000000u ? (int32_t)take_u32(b, &ok) : 0;
-    if (type < 1 || type > 7 || iso > 3) {
-        if (type >= 8 && type <= 12 && iso <= 3) fail(b->h, "UnsupportedOperationException: Curved geometry types are not supported.");
-        else fail(b->h, "ParseException: Unknown WKB type %u", iso > 3 ? code & 0xffff : type);
+    if (type < 1 || type > 12 || iso > 3) {
+        fail(b->h, "ParseException: Unknown WKB type %u", iso > 3 ? code & 0xffff : type);
         return NULL;
     }
     uint32_t count = ok && type != 1 ? take_u32(b, &ok) : 1;
@@ -266,6 +275,12 @@ static Geom *read_wkb(Bytes *b, int depth) {
         take_points(b, g, 0, 1);
         // This is how WKB says empty.
         if (isnan(g->xy[0]) && isnan(g->xy[1])) { geom_free(g); g = leaf_new(POINT, 0, has_z, has_m); }
+    } else if (type == 8) {
+        if (!enough(b, count, point)) return NULL;
+        Geom *s = sequence_new(count, has_z, has_m);
+        take_points(b, s, 0, count);
+        g = GEOSGeom_createCircularString_r(b->h, s);
+        if (!g) return NULL;
     } else if (type == 2) {
         if (!enough(b, count, point)) return NULL;
         g = leaf_new(LINE, count, has_z, has_m);
@@ -299,12 +314,13 @@ static Geom *read_wkb(Bytes *b, int depth) {
         Bag bag = { 0 };
         for (uint32_t i = 0; i < count; i++) {
             Geom *child = read_wkb(b, depth + 1);
-            bool fits = child && (type == 7 || child->type == (int)(type == 4 ? POINT : type == 5 ? LINE : POLYGON));
+            bool fits = child && (type >= 7 || child->type == (int)(type == 4 ? POINT : type == 5 ? LINE : POLYGON));
             if (child && !fits) { fail(b->h, "ParseException: Bad geometry type encountered in collection"); geom_free(child); }
             if (!fits) { bag_drop(&bag); return NULL; }
             bag_add(&bag, child);
         }
-        g = bag_close_as(&bag, type == 4 ? MULTIPOINT : type == 5 ? MULTILINE : type == 6 ? MULTIPOLYGON : COLLECTION);
+        if (type > 8 && !parts_are_right(b->h, (int)type, &bag)) return NULL;
+        g = bag_close_as(&bag, type == 4 ? MULTIPOINT : type == 5 ? MULTILINE : type == 6 ? MULTIPOLYGON : type == 7 ? COLLECTION : (int)type);
         if (count) g->has_z |= has_z;
         g->has_m |= has_m;
     }
@@ -340,10 +356,13 @@ API Geom *GEOSWKBReader_readHEX_r(H h, WKBReader *r, const unsigned char *hex, s
     return g;
 }
 
+/// A curve polygon always has a shell, but an empty one is written without.
+static uint32_t parts_written(const Geom *g) { return g->type == CURVEPOLYGON && is_empty(g) ? 0 : g->parts; }
+
 static size_t wkb_size(const Geom *g, int point) {
     if (is_collection(g)) {
         size_t size = 13;
-        for (uint32_t i = 0; i < g->parts; i++) size += wkb_size(g->children[i], point);
+        for (uint32_t i = 0; i < parts_written(g); i++) size += wkb_size(g->children[i], point);
         return size;
     }
     if (g->type == POINT) return 9 + (size_t)point;
@@ -374,7 +393,7 @@ static uint8_t *give_points(uint8_t *to, const Geom *g, bool z, bool m, bool swa
 }
 
 static uint8_t *write_wkb(uint8_t *to, const Geom *g, const WKBWriter *w, bool srid) {
-    static const uint32_t CODES[] = { 1, 2, 2, 3, 4, 5, 6, 7 };
+    static const uint32_t CODES[] = { 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     bool swap = w->order != 1, z = any_z(g) && w->dims >= 3, m = any_m(g) && w->dims >= (z ? 4 : 3);
     uint32_t code = CODES[g->type];
     if (w->flavor == 2) code += 1000u * z + 2000u * m;
@@ -389,8 +408,9 @@ static uint8_t *write_wkb(uint8_t *to, const Geom *g, const WKBWriter *w, bool s
         return give_points(to, &empty, z, m, swap);
     }
     if (is_collection(g)) {
-        to = give_u32(to, g->parts, swap);
-        for (uint32_t i = 0; i < g->parts; i++) to = write_wkb(to, g->children[i], w, false);
+        uint32_t parts = parts_written(g);
+        to = give_u32(to, parts, swap);
+        for (uint32_t i = 0; i < parts; i++) to = write_wkb(to, g->children[i], w, false);
         return to;
     }
     if (g->type != POLYGON) return give_points(give_u32(to, g->count, swap), g, z, m, swap);
@@ -586,7 +606,7 @@ static Geom *read_leaf(Reader *r, int type, Points p) {
         } else {
             Geom *s = sequence_new(p.count, p.z, p.m);
             store(s, &p, 0, 0, p.count);
-            g = type == POINT ? GEOSGeom_createPoint_r(r->h, s) : type == RING ? GEOSGeom_createLinearRing_r(r->h, s) : GEOSGeom_createLineString_r(r->h, s);
+            g = type == POINT ? GEOSGeom_createPoint_r(r->h, s) : type == RING ? GEOSGeom_createLinearRing_r(r->h, s) : type == ARCS ? GEOSGeom_createCircularString_r(r->h, s) : GEOSGeom_createLineString_r(r->h, s);
         }
     }
 done:
@@ -597,8 +617,13 @@ done:
 
 static Geom *read_tagged(Reader *r);
 
+static bool next_is_name(Reader *r) {
+    char text[24];
+    return word(r, text, sizeof text) && strcmp(text, "EMPTY") != 0;
+}
+
 static Geom *read_body(Reader *r, int type, Points form) {
-    if (!is_collection(&(Geom){ .type = type })) return read_leaf(r, type, form);
+    if (!is_collection_type(type)) return read_leaf(r, type, form);
     Bag bag = { 0 };
     if (!take_word(r, "EMPTY")) {
         if (!take_char(r, '(')) { complain(r, "word"); return NULL; }
@@ -614,12 +639,14 @@ static Geom *read_body(Reader *r, int type, Points form) {
                     geom_free(child);
                     child = NULL;
                 }
+            } else if (type > COLLECTION && next_is_name(r)) {
+                child = read_tagged(r);
             } else if (bare) {
                 Points one = form;
                 if (read_point(r, &one)) { child = leaf_new(POINT, 1, one.z, one.m); store(child, &one, 0, 0, 1); }
                 free(one.values);
             } else {
-                child = read_leaf(r, type == MULTIPOINT ? POINT : type == MULTILINE ? LINE : POLYGON, form);
+                child = read_leaf(r, type == MULTIPOINT ? POINT : type == MULTIPOLYGON || type == MULTISURFACE ? POLYGON : LINE, form);
             }
             if (!child) { bag_drop(&bag); return NULL; }
             if (type != COLLECTION && !form.known && child->count) { form.known = true; form.z = child->has_z; form.m = child->has_m; form.dims = 2 + form.z + form.m; }
@@ -627,6 +654,7 @@ static Geom *read_body(Reader *r, int type, Points form) {
         } while (take_char(r, ','));
         if (!take_char(r, ')')) { complain(r, "word"); bag_drop(&bag); return NULL; }
     }
+    if (type > COLLECTION && !parts_are_right(r->h, type, &bag)) return NULL;
     Geom *g = bag_close_as(&bag, type);
     if (g->parts) g->has_z |= form.z;
     g->has_m |= form.m;
@@ -654,7 +682,6 @@ static Geom *read_tagged(Reader *r) {
         form.known = *rest != 0;
     }
     if (type < 0) { fail(r->h, "ParseException: Unknown type: '%s'", name); return NULL; }
-    if (type > COLLECTION) { fail(r->h, "UnsupportedOperationException: Curved geometry types are not supported."); return NULL; }
     r->at += length;
     if (!form.known) {
         if (take_word(r, "ZM")) form.z = form.m = form.known = true;
@@ -705,7 +732,8 @@ static void say_points(Text *t, const Geom *g, const WKTWriter *w, bool z, bool 
 }
 static void say_body(Text *t, const Geom *g, const WKTWriter *w, bool z, bool m);
 static void say_tagged(Text *t, const Geom *g, const WKTWriter *w) {
-    static const char *const NAMES[] = { "POINT", "LINESTRING", "LINEARRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION" };
+    static const char *const NAMES[] = { "POINT", "LINESTRING", "LINEARRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION",
+                                         "CIRCULARSTRING", "COMPOUNDCURVE", "CURVEPOLYGON", "MULTICURVE", "MULTISURFACE" };
     bool z = any_z(g) && w->dims >= 3, m = any_m(g) && w->dims >= (z ? 4 : 3);
     say(t, NAMES[g->type]);
     if (w->old_3d) say(t, m && !z ? " M " : " ");
@@ -717,11 +745,11 @@ static void say_body(Text *t, const Geom *g, const WKTWriter *w, bool z, bool m)
         say(t, "(");
         for (uint32_t r = 0; r < g->parts; r++) { if (r) say(t, ", "); say_points(t, &g->rings[r], w, z, m, false); }
         say(t, ")");
-    } else if (is_collection(g) && g->parts) {
+    } else if (is_collection(g) && parts_written(g)) {
         say(t, "(");
         for (uint32_t i = 0; i < g->parts; i++) {
             if (i) say(t, ", ");
-            if (g->type == COLLECTION) say_tagged(t, g->children[i], w); else say_body(t, g->children[i], w, z, m);
+            if (g->type == COLLECTION || g->children[i]->type > COLLECTION) say_tagged(t, g->children[i], w); else say_body(t, g->children[i], w, z, m);
         }
         say(t, ")");
     } else if (!is_collection(g) && g->type != POLYGON) {
@@ -753,7 +781,7 @@ API char *GEOSWKTWriter_write_r(H h, WKTWriter *w, const Geom *g) {
 }
 API Geom *GEOSGeomFromWKT_r(H h, const char *wkt) { WKTReader r = { false }; return GEOSWKTReader_read_r(h, &r, wkt); }
 API char *GEOSGeomToWKT_r(H h, const Geom *g) {
-    WKTWriter w = { .precision = 16, .dims = 4, .trim = false };
+    WKTWriter w = { .precision = 16, .dims = 2, .trim = false };
     return GEOSWKTWriter_write_r(h, &w, g);
 }
 

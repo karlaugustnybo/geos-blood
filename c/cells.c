@@ -8,6 +8,7 @@ uint64_t geos_cell_shares(LAYER_TYPES, const Box *, size_t, const Box *, size_t,
 API int GEOSGridIntersectionFractions_r(
     H h, const Geom *g, double min_x, double min_y, double max_x, double max_y, unsigned columns, unsigned rows, float *cells
 ) {
+    NO_CURVES(h, g, 0);
     if (!columns || !rows) { fail(h, "IllegalArgumentException: A grid needs columns and rows"); return 0; }
     if (!is_finite(g)) { fail(h, "IllegalArgumentException: Coordinates must be finite"); return 0; }
     if (is_empty(g)) return 1;

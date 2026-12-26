@@ -59,6 +59,7 @@ static Geom *raised(Geom *result, const Geom *const *geoms, unsigned count) {
 typedef struct { Geom **cuts, **dangles, **invalid; } Extras;
 
 static Geom *polygonize(H h, const Geom *const *geoms, unsigned count, uint32_t rule, Extras extras) {
+    for (unsigned i = 0; i < count; i++) NO_CURVES(h, geoms[i], NULL);
     Lines lines = { 0 };
     for (unsigned i = 0; i < count; i++) lines_add(&lines, geoms[i]);
     Point *points = room((lines.points + 1) * sizeof *points);

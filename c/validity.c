@@ -61,6 +61,7 @@ bool is_valid(const Geom *g) {
 }
 
 API char GEOSisValid_r(H h, const Geom *g) {
+    NO_CURVES(h, g, 2);
     double place[2];
     uint64_t fault = fault_of(g, false, place);
     if (fault == TRAPPED) { trapped(h); return 2; }
@@ -74,6 +75,7 @@ static char *text_copy(const char *text) {
 }
 
 API char *GEOSisValidReason_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     double place[2];
     uint64_t fault = fault_of(g, false, place);
     if (fault == TRAPPED) { trapped(h); return NULL; }
@@ -85,6 +87,7 @@ API char *GEOSisValidReason_r(H h, const Geom *g) {
 
 enum { ALLOWS_SELF_TOUCH = 1 };
 API char GEOSisValidDetail_r(H h, const Geom *g, int flags, char **reason, Geom **location) {
+    NO_CURVES(h, g, 2);
     double place[2];
     uint64_t fault = fault_of(g, flags & ALLOWS_SELF_TOUCH, place);
     if (reason) *reason = NULL;
@@ -129,12 +132,15 @@ static uint64_t count_not_simple(const Geom *g, bool wants_all, Answer *to) {
 }
 
 API char GEOSisSimple_r(H h, const Geom *g) {
+    NO_CURVES(h, g, 2);
     uint64_t found = count_not_simple(g, false, NULL);
     if (!found) { trapped(h); return 2; }
     return found == 1;
 }
 
+API char GEOSisClosed_r(H h, const Geom *g);
 API char GEOSisRing_r(H h, const Geom *g) {
+    if (g->type == COMPOUND || g->type == ARCS) return GEOSisClosed_r(h, g) && !is_empty(g) ? GEOSisSimple_r(h, g) : 0;
     if ((g->type != LINE && g->type != RING) || !g->count) return 0;
     const Point *points = (const Point *)g->xy;
     if (points[0].x != points[g->count - 1].x || points[0].y != points[g->count - 1].y) return 0;
@@ -142,6 +148,7 @@ API char GEOSisRing_r(H h, const Geom *g) {
 }
 
 API char GEOSisSimpleDetail_r(H h, const Geom *g, int find_all, Geom **location) {
+    NO_CURVES(h, g, 2);
     Answer answer = { 0 };
     uint64_t found = count_not_simple(g, find_all, &answer);
     if (location) *location = NULL;

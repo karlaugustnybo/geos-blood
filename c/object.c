@@ -50,7 +50,7 @@ bool trapped(H h) {
 API H GEOS_init_r(void) {
     H h = room(sizeof *h);
     memset(h, 0, sizeof *h);
-    h->wkb_dims = 4;
+    h->wkb_dims = 2;
     h->wkb_order = 1;
     return h;
 }
@@ -117,7 +117,11 @@ static Geom *block_new(int type, uint32_t count, bool has_z, bool has_m, size_t 
 }
 
 Geom *sequence_new(uint32_t count, bool has_z, bool has_m) { return block_new(SEQUENCE, count, has_z, has_m, 0); }
-Geom *leaf_new(int type, uint32_t count, bool has_z, bool has_m) { return block_new(type, count, has_z, has_m, 0); }
+Geom *leaf_new(int type, uint32_t count, bool has_z, bool has_m) {
+    Geom *g = block_new(type, count, has_z, has_m, 0);
+    g->curved = type == ARCS;
+    return g;
+}
 
 Geom *polygon_new(uint32_t rings, const uint32_t *counts, bool has_z, bool has_m) {
     uint32_t total = 0;
@@ -149,11 +153,15 @@ Geom *polygon_new(uint32_t rings, const uint32_t *counts, bool has_z, bool has_m
 }
 
 Geom *collection_new(int type, Geom **children, uint32_t count) {
+    Geom *shell = type == CURVEPOLYGON && !count ? empty_new(RING) : NULL;
+    if (shell) { children = &shell; count = 1; }
     Geom *g = block_new(type, 0, false, false, count * sizeof(Geom *));
     g->parts = count;
     g->children = (Geom **)(g + 1);
+    g->curved = type > COLLECTION;
     if (count) memcpy(g->children, children, count * sizeof(Geom *));
     for (uint32_t i = 0; i < count; i++) {
+        g->curved |= children[i]->curved;
         g->has_z |= any_z(children[i]);
         g->has_m |= any_m(children[i]);
     }
@@ -161,7 +169,7 @@ Geom *collection_new(int type, Geom **children, uint32_t count) {
 }
 
 Geom *empty_new(int type) {
-    if (type >= MULTIPOINT) return collection_new(type, NULL, 0);
+    if (is_collection_type(type)) return collection_new(type, NULL, 0);
     if (type == POLYGON) { uint32_t none = 0; return polygon_new(1, &none, false, false); }
     return leaf_new(type, 0, false, false);
 }
@@ -226,12 +234,14 @@ bool is_empty(const Geom *g) {
 bool any_z(const Geom *g) { return g->has_z; }
 bool any_m(const Geom *g) { return g->has_m; }
 
+bool refuse_curves(H h) { fail(h, "UnsupportedOperationException: Curved geometry types are not supported."); return false; }
+
 /// -1 for a collection of nothing.
 int dimension(const Geom *g) {
     switch (g->type) {
         case POINT: case MULTIPOINT: return 0;
-        case LINE: case RING: case MULTILINE: return 1;
-        case POLYGON: case MULTIPOLYGON: return 2;
+        case LINE: case RING: case MULTILINE: case ARCS: case COMPOUND: case MULTICURVE: return 1;
+        case POLYGON: case MULTIPOLYGON: case CURVEPOLYGON: case MULTISURFACE: return 2;
     }
     int most = -1;
     for (uint32_t i = 0; i < g->parts; i++) { int d = dimension(g->children[i]); if (d > most) most = d; }
@@ -262,6 +272,30 @@ static Box box_of_points(const double *xy, size_t count, bool *finite) {
     return box;
 }
 
+/// Add the places where the arc through three points goes farthest left, right, up and down.
+static Box box_with_arc(Box box, const double *p) {
+    double ax = p[2] - p[0], ay = p[3] - p[1], bx = p[4] - p[0], by = p[5] - p[1];
+    double turn = ax * by - ay * bx, x, y;
+    if (bx == 0 && by == 0) {
+        // A whole circle, with the middle point across from the ends.
+        x = p[0] + ax / 2; y = p[1] + ay / 2;
+    } else {
+        if (turn == 0) return box;
+        double a = ax * ax + ay * ay, b = bx * bx + by * by;
+        x = p[0] + (by * a - ay * b) / (2 * turn);
+        y = p[1] + (ax * b - bx * a) / (2 * turn);
+    }
+    double radius = hypot(p[0] - x, p[1] - y);
+    const double far[4][2] = { { x + radius, y }, { x, y + radius }, { x - radius, y }, { x, y - radius } };
+    for (int i = 0; i < 4; i++) {
+        // On the arc if it is on the same side of the chord as the middle point.
+        double side = (far[i][0] - p[0]) * by - (far[i][1] - p[1]) * bx;
+        if ((bx != 0 || by != 0) && !(turn > 0 ? side > 0 : side < 0)) continue;
+        box = box_union(box, (Box){ far[i][0], far[i][1], far[i][0], far[i][1] });
+    }
+    return box;
+}
+
 Box box_of(const Geom *constant) {
     Geom *g = (Geom *)constant;
     if (atomic_load_explicit(&g->box_state, memory_order_acquire)) return g->box;
@@ -274,6 +308,7 @@ Box box_of(const Geom *constant) {
         }
     } else {
         box = box_of_points(g->xy, g->count, &finite);
+        if (g->type == ARCS && finite) for (uint32_t i = 0; i + 2 < g->count; i += 2) box = box_with_arc(box, g->xy + 2 * (size_t)i);
     }
     // Two threads may both get here, and then they write the same.
     g->box = box;

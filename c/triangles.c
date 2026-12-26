@@ -19,6 +19,7 @@ static double *points_of(H h, const Geom *g, size_t *count) {
 }
 
 API Geom *GEOSDelaunayTriangulation_r(H h, const Geom *g, double tolerance, int only_edges) {
+    NO_CURVES(h, g, NULL);
     size_t count = 0;
     double *points = points_of(h, g, &count);
     if (!points) return NULL;
@@ -32,6 +33,7 @@ API Geom *GEOSDelaunayTriangulation_r(H h, const Geom *g, double tolerance, int 
 }
 
 API Geom *GEOSVoronoiDiagram_r(H h, const Geom *g, const Geom *within, double tolerance, int flags) {
+    NO_CURVES(h, g, NULL); NO_CURVES(h, within, NULL);
     size_t count = 0;
     double *points = points_of(h, g, &count);
     if (!points) return NULL;
@@ -62,6 +64,7 @@ API Geom *GEOSVoronoiDiagram_r(H h, const Geom *g, const Geom *within, double to
 }
 
 API Geom *GEOSConstrainedDelaunayTriangulation_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     const Shape *s = shape_of(g);
     Answer answer = { 0 };
     if (s->areas.point_count) {

@@ -166,5 +166,5 @@ static Geom *simplify(H h, const Geom *g, double tolerance, bool is_together) {
     return result;
 }
 
-API Geom *GEOSSimplify_r(H h, const Geom *g, double tolerance) { return simplify(h, g, tolerance, false); }
-API Geom *GEOSTopologyPreserveSimplify_r(H h, const Geom *g, double tolerance) { return simplify(h, g, tolerance, true); }
+API Geom *GEOSSimplify_r(H h, const Geom *g, double tolerance) { NO_CURVES(h, g, NULL); return simplify(h, g, tolerance, false); }
+API Geom *GEOSTopologyPreserveSimplify_r(H h, const Geom *g, double tolerance) { NO_CURVES(h, g, NULL); return simplify(h, g, tolerance, true); }

@@ -20,6 +20,7 @@ static int dimension_of_all(const Geom *g, int so_far) {
 }
 
 API Geom *GEOSCoverageUnion_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     const Shape *s = shape_with_dots(g);
     if (!is_empty(g) && dimension_of_all(g, UNKNOWN) == MIXED) { fail(h, "IllegalArgumentException: Overlay input is mixed-dimension"); return NULL; }
     int d = s->areas.point_count ? 2 : s->lines.point_count ? 1 : dimension(g);
@@ -68,6 +69,7 @@ static void unborrow(Geom *group) { group->parts = 0; geom_free(group); }
 
 /// What touches nothing else stays as it is, and the union of every other group is on its own.
 API Geom *GEOSDisjointSubsetUnion_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     if (!is_collection(g) || is_empty(g)) return GEOSUnaryUnion_r(h, g);
     Geom **list = NULL;
     uint32_t count = 0, size = 0;

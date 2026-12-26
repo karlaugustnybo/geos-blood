@@ -37,14 +37,17 @@ static bool is_share(H h, double ratio) {
 }
 
 API Geom *GEOSConcaveHull_r(H h, const Geom *g, double ratio, unsigned allows_holes) {
+    NO_CURVES(h, g, NULL);
     return is_share(h, ratio) ? concave(h, g, ratio, false, allows_holes) : NULL;
 }
 API Geom *GEOSConcaveHullByLength_r(H h, const Geom *g, double length, unsigned allows_holes) {
+    NO_CURVES(h, g, NULL);
     if (!(length >= 0)) { fail(h, "IllegalArgumentException: Edge length must be non-negative"); return NULL; }
     return concave(h, g, length, true, allows_holes);
 }
 
 API Geom *GEOSConcaveHullOfPolygons_r(H h, const Geom *g, double ratio, unsigned is_tight, unsigned allows_holes) {
+    NO_CURVES(h, g, NULL);
     if (!is_share(h, ratio)) return NULL;
     if (g->type != POLYGON && g->type != MULTIPOLYGON) { fail(h, "IllegalArgumentException: Input must be polygonal"); return NULL; }
     if (is_empty(g)) return empty_new(POLYGON);
@@ -71,6 +74,7 @@ API Geom *GEOSConcaveHullOfPolygons_r(H h, const Geom *g, double ratio, unsigned
 enum { BY_COUNT = 1, BY_AREA = 2 };
 
 API Geom *GEOSPolygonHullSimplifyMode_r(H h, const Geom *g, unsigned is_outer, unsigned mode, double value) {
+    NO_CURVES(h, g, NULL);
     if (g->type != POLYGON && g->type != MULTIPOLYGON) { fail(h, "IllegalArgumentException: Input geometry must be polygonal"); return NULL; }
     if (mode != BY_COUNT && mode != BY_AREA) { fail(h, "IllegalArgumentException: GEOSPolygonHullSimplifyMode_r: Unknown parameterMode"); return NULL; }
     bool is_below = value < 0;
@@ -89,5 +93,6 @@ API Geom *GEOSPolygonHullSimplifyMode_r(H h, const Geom *g, unsigned is_outer, u
     return with_heights(result, &g, 1, false);
 }
 API Geom *GEOSPolygonHullSimplify_r(H h, const Geom *g, unsigned is_outer, double share) {
+    NO_CURVES(h, g, NULL);
     return GEOSPolygonHullSimplifyMode_r(h, g, is_outer, BY_COUNT, share);
 }

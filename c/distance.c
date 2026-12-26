@@ -6,7 +6,6 @@ double geos_hausdorff(SHAPE_TYPES, SHAPE_TYPES, uint64_t);
 double geos_frechet(const double *, size_t, const double *, size_t);
 double geos_project(LAYER_TYPES, double, double);
 uint64_t geos_interpolate(LAYER_TYPES, double, double *, size_t);
-int GEOSLength_r(H, const Geom *, double *);
 
 double geos_distance_to_point(LAYER_TYPES, const Box *, size_t, uint32_t, double, double, double, double *, size_t);
 
@@ -60,16 +59,19 @@ static double apart(const Geom *a, const Geom *b, double enough, double ends[4])
 }
 
 API int GEOSDistance_r(H h, const Geom *a, const Geom *b, double *answer) {
+    NO_CURVES(h, a, 0); NO_CURVES(h, b, 0);
     double ends[4];
     *answer = is_empty(a) || is_empty(b) ? 0 : apart(a, b, 0, ends);
     return !trapped(h);
 }
-API int GEOSDistanceIndexed_r(H h, const Geom *a, const Geom *b, double *answer) { return GEOSDistance_r(h, a, b, answer); }
+API int GEOSDistanceIndexed_r(H h, const Geom *a, const Geom *b, double *answer) { NO_CURVES(h, a, 0); NO_CURVES(h, b, 0); return GEOSDistance_r(h, a, b, answer); }
 API int GEOSPreparedDistance_r(H h, const GEOSPreparedGeometry *a, const Geom *b, double *answer) {
+    NO_CURVES(h, b, 0);
     return GEOSDistance_r(h, a->geometry, b, answer);
 }
 
 API char GEOSDistanceWithin_r(H h, const Geom *a, const Geom *b, double limit) {
+    NO_CURVES(h, a, 2); NO_CURVES(h, b, 2);
     if (is_empty(a) || is_empty(b)) return 0;
     // Boxes can be told apart without looking at anything inside.
     if (is_finite(a) && is_finite(b)) {
@@ -82,10 +84,12 @@ API char GEOSDistanceWithin_r(H h, const Geom *a, const Geom *b, double limit) {
     return trapped(h) ? 2 : distance <= limit;
 }
 API char GEOSPreparedDistanceWithin_r(H h, const GEOSPreparedGeometry *a, const Geom *b, double limit) {
+    NO_CURVES(h, b, 2);
     return GEOSDistanceWithin_r(h, a->geometry, b, limit);
 }
 
 API Geom *GEOSNearestPoints_r(H h, const Geom *a, const Geom *b) {
+    NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL);
     if (is_empty(a) || is_empty(b)) return NULL;
     Geom *sequence = sequence_new(2, false, false);
     apart(a, b, 0, sequence->xy);
@@ -93,6 +97,7 @@ API Geom *GEOSNearestPoints_r(H h, const Geom *a, const Geom *b) {
     return sequence;
 }
 API Geom *GEOSPreparedNearestPoints_r(H h, const GEOSPreparedGeometry *a, const Geom *b) {
+    NO_CURVES(h, b, NULL);
     return GEOSNearestPoints_r(h, a->geometry, b);
 }
 
@@ -108,8 +113,9 @@ static int hausdorff(H h, const Geom *a, const Geom *b, uint64_t pieces, double 
     *answer = is_empty(a) || is_empty(b) ? 0 : geos_hausdorff(SHAPE(shape_with_dots(a)), SHAPE(shape_with_dots(b)), pieces);
     return !trapped(h);
 }
-API int GEOSHausdorffDistance_r(H h, const Geom *a, const Geom *b, double *answer) { return hausdorff(h, a, b, 1, answer); }
+API int GEOSHausdorffDistance_r(H h, const Geom *a, const Geom *b, double *answer) { NO_CURVES(h, a, 0); NO_CURVES(h, b, 0); return hausdorff(h, a, b, 1, answer); }
 API int GEOSHausdorffDistanceDensify_r(H h, const Geom *a, const Geom *b, double fraction, double *answer) {
+    NO_CURVES(h, a, 0); NO_CURVES(h, b, 0);
     return hausdorff(h, a, b, pieces_of(h, fraction), answer);
 }
 
@@ -150,8 +156,9 @@ static int frechet(H h, const Geom *a, const Geom *b, uint64_t pieces, double *a
     free(points);
     return !trapped(h);
 }
-API int GEOSFrechetDistance_r(H h, const Geom *a, const Geom *b, double *answer) { return frechet(h, a, b, 1, answer); }
+API int GEOSFrechetDistance_r(H h, const Geom *a, const Geom *b, double *answer) { NO_CURVES(h, a, 0); NO_CURVES(h, b, 0); return frechet(h, a, b, 1, answer); }
 API int GEOSFrechetDistanceDensify_r(H h, const Geom *a, const Geom *b, double fraction, double *answer) {
+    NO_CURVES(h, a, 0); NO_CURVES(h, b, 0);
     return frechet(h, a, b, pieces_of(h, fraction), answer);
 }
 
@@ -189,6 +196,7 @@ static Layer tracks_of(const Geom *g, void **made) {
 }
 
 API double GEOSProject_r(H h, const Geom *g, const Geom *p) {
+    NO_CURVES(h, g, -1); NO_CURVES(h, p, -1);
     if (p->type != POINT) { fail(h, "third argument of GEOSProject_r must be Point"); return -1; }
     if (!only_lines(h, g)) return -1;
     if (is_empty(g) || !p->count) return 0;
@@ -204,6 +212,7 @@ static double track_length(const Geom *g) {
     return length;
 }
 API double GEOSProjectNormalized_r(H h, const Geom *g, const Geom *p) {
+    NO_CURVES(h, g, -1); NO_CURVES(h, p, -1);
     double along = GEOSProject_r(h, g, p);
     if (along == -1) return -1;
     double length = is_empty(g) ? 0 : track_length(g);
@@ -222,6 +231,7 @@ static bool height_at(const Geom *g, uint64_t *i, const double **z) {
 }
 
 API Geom *GEOSInterpolate_r(H h, const Geom *g, double along) {
+    NO_CURVES(h, g, NULL);
     if (!only_lines(h, g)) return NULL;
     if (is_empty(g)) { Geom *none = empty_new(POINT); none->srid = g->srid; return none; }
     void *made;
@@ -244,6 +254,7 @@ API Geom *GEOSInterpolate_r(H h, const Geom *g, double along) {
     return point;
 }
 API Geom *GEOSInterpolateNormalized_r(H h, const Geom *g, double fraction) {
+    NO_CURVES(h, g, NULL);
     if (!only_lines(h, g)) return NULL;
     double length = is_empty(g) ? 0 : track_length(g);
     if (trapped(h)) return NULL;

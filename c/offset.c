@@ -63,12 +63,13 @@ static Geom *buffer(H h, const Geom *g, double distance, GEOSBufferParams p) {
     return bag_close(&answer.areas, POLYGON);
 }
 
-API Geom *GEOSBufferWithParams_r(H h, const Geom *g, const GEOSBufferParams *p, double distance) { return on_grid_of(g, buffer(h, g, distance, *p)); }
+API Geom *GEOSBufferWithParams_r(H h, const Geom *g, const GEOSBufferParams *p, double distance) { NO_CURVES(h, g, NULL); return on_grid_of(g, buffer(h, g, distance, *p)); }
 API Geom *GEOSBufferWithStyle_r(H h, const Geom *g, double distance, int quarter, int cap, int join, double mitre_limit) {
+    NO_CURVES(h, g, NULL);
     if (!is_style(h, cap, "endCap") || !is_style(h, join, "join")) return NULL;
     return on_grid_of(g, buffer(h, g, distance, (GEOSBufferParams){ .cap = cap, .join = join, .quarter = quarter, .mitre_limit = mitre_limit }));
 }
-API Geom *GEOSBuffer_r(H h, const Geom *g, double distance, int quarter) { return GEOSBufferWithStyle_r(h, g, distance, quarter, 1, 1, 5); }
+API Geom *GEOSBuffer_r(H h, const Geom *g, double distance, int quarter) { NO_CURVES(h, g, NULL); return GEOSBufferWithStyle_r(h, g, distance, quarter, 1, 1, 5); }
 
 uint64_t geos_offset_curve(const double *, size_t, double distance, uint64_t quarter, uint32_t join, double mitre_limit, uint64_t to);
 
@@ -107,6 +108,7 @@ static bool add_offset(H h, const Geom *g, double distance, GEOSBufferParams p, 
 }
 
 API Geom *GEOSOffsetCurve_r(H h, const Geom *g, double distance, int quarter, int join, double mitre_limit) {
+    NO_CURVES(h, g, NULL);
     if (!is_style(h, join, "join")) return NULL;
     if (!isfinite(distance)) { fail(h, "IllegalArgumentException: OffsetCurve distance must be a finite value"); return NULL; }
     Answer answer = { 0 };
@@ -118,5 +120,6 @@ API Geom *GEOSOffsetCurve_r(H h, const Geom *g, double distance, int quarter, in
     return bag_close(&answer.lines, LINE);
 }
 API Geom *GEOSSingleSidedBuffer_r(H h, const Geom *g, double distance, int quarter, int join, double mitre_limit, int left) {
+    NO_CURVES(h, g, NULL);
     return GEOSOffsetCurve_r(h, g, left ? distance : -distance, quarter, join, mitre_limit);
 }

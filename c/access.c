@@ -200,11 +200,14 @@ static bool may_hold(int type, const Geom *child) {
         case MULTILINE: return child->type == LINE || child->type == RING;
         case MULTIPOLYGON: return child->type == POLYGON;
         case COLLECTION: return true;
+        case COMPOUND: return child->type == LINE || child->type == ARCS;
+        case CURVEPOLYGON: case MULTICURVE: return child->type == LINE || child->type == RING || child->type == ARCS || child->type == COMPOUND;
+        case MULTISURFACE: return child->type == POLYGON || child->type == CURVEPOLYGON;
     }
     return false;
 }
 API Geom *GEOSGeom_createCollection_r(H h, int type, Geom **children, unsigned count) {
-    if (type < MULTIPOINT || type > COLLECTION) { fail(h, ILLEGAL "Unsupported type request for GEOSGeom_createCollection_r"); return NULL; }
+    if (type < MULTIPOINT || type > MULTISURFACE || (type > COLLECTION && type < MULTICURVE)) { fail(h, ILLEGAL "Unsupported type request for GEOSGeom_createCollection_r"); return NULL; }
     for (unsigned i = 0; i < count; i++) {
         if (children[i] && may_hold(type, children[i])) continue;
         fail(h, ILLEGAL "Unexpected element of a collection of type %d", type);
@@ -214,8 +217,9 @@ API Geom *GEOSGeom_createCollection_r(H h, int type, Geom **children, unsigned c
     return collection_new(type, children, count);
 }
 API Geom *GEOSGeom_createEmptyCollection_r(H h, int type) { return GEOSGeom_createCollection_r(h, type, NULL, 0); }
+static bool is_many(const Geom *g);
 API Geom **GEOSGeom_releaseCollection_r(H h, Geom *g, unsigned *count) {
-    if (!is_collection(g)) { fail(h, ILLEGAL "Parameter collection of GEOSGeom_releaseCollection_r must not be a simple geometry"); return NULL; }
+    if (!is_many(g)) { fail(h, ILLEGAL "Parameter collection of GEOSGeom_releaseCollection_r must not be a simple geometry"); return NULL; }
     *count = g->parts;
     Geom **children = g->parts ? room(g->parts * sizeof *children) : NULL;
     if (g->parts) memcpy(children, g->children, g->parts * sizeof *children);
@@ -226,24 +230,68 @@ API Geom **GEOSGeom_releaseCollection_r(H h, Geom *g, unsigned *count) {
 API Geom *GEOSGeom_clone_r(H h, const Geom *g) { (void)h; return geom_clone(g); }
 API void GEOSGeom_destroy_r(H h, Geom *g) { (void)h; geom_free(g); }
 
-static Geom *no_curves(H h) { fail(h, "UnsupportedOperationException: Curved geometry types are not supported."); return NULL; }
-API Geom *GEOSGeom_createCircularString_r(H h, Geom *s) { geom_free(s); return no_curves(h); }
-API Geom *GEOSGeom_createEmptyCircularString_r(H h) { return no_curves(h); }
-API Geom *GEOSGeom_createEmptyCompoundCurve_r(H h) { return no_curves(h); }
-API Geom *GEOSGeom_createEmptyCurvePolygon_r(H h) { return no_curves(h); }
-API Geom *GEOSGeom_createCompoundCurve_r(H h, Geom **curves, unsigned count) {
-    for (unsigned i = 0; i < count; i++) geom_free(curves[i]);
-    return no_curves(h);
+// Curves.
+
+API Geom *GEOSGeom_createCircularString_r(H h, Geom *s) {
+    if (s->count == 2) {
+        fail(h, ILLEGAL "point array must contain 0 or >2 elements");
+        geom_free(s);
+        return NULL;
+    }
+    s->type = ARCS;
+    s->curved = true;
+    return s;
 }
+API Geom *GEOSGeom_createEmptyCircularString_r(H h) { (void)h; return empty_new(ARCS); }
+API Geom *GEOSGeom_createEmptyCompoundCurve_r(H h) { (void)h; return empty_new(COMPOUND); }
+API Geom *GEOSGeom_createEmptyCurvePolygon_r(H h) { (void)h; return empty_new(CURVEPOLYGON); }
+
+static const double *curve_end(const Geom *curve, bool last) {
+    if (curve->type == COMPOUND) {
+        if (is_empty(curve)) return NULL;
+        return curve_end(curve->children[last ? curve->parts - 1 : 0], last);
+    }
+    return curve->count ? curve->xy + (last ? 2 * ((size_t)curve->count - 1) : 0) : NULL;
+}
+
+/// Why these cannot be the parts of a geometry of this type, or NULL if they can.
+const char *wrong_parts(int type, Geom *const *parts, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (!parts[i] || !may_hold(type, parts[i])) return "Unexpected element of a collection";
+        if (type != COMPOUND && type != CURVEPOLYGON) continue;
+        const double *start = curve_end(parts[i], false);
+        if (type == CURVEPOLYGON) {
+            if (!start && i == 0 && count > 1 && !is_empty(parts[1])) return "shell is empty but holes are not";
+            continue;
+        }
+        if (!start) return "A section of CompoundCurve is empty";
+        if (i == 0) continue;
+        const double *before = curve_end(parts[i - 1], true);
+        if (start[0] != before[0] || start[1] != before[1]) return "Sections of CompoundCurve are not contiguous";
+    }
+    return NULL;
+}
+static Geom *curve_of(H h, int type, Geom **parts, uint32_t count) {
+    const char *wrong = wrong_parts(type, parts, count);
+    if (!wrong) return collection_new(type, parts, count);
+    fail(h, ILLEGAL "%s", wrong);
+    for (uint32_t i = 0; i < count; i++) geom_free(parts[i]);
+    return NULL;
+}
+API Geom *GEOSGeom_createCompoundCurve_r(H h, Geom **curves, unsigned count) { return curve_of(h, COMPOUND, curves, count); }
 API Geom *GEOSGeom_createCurvePolygon_r(H h, Geom *shell, Geom **holes, unsigned count) {
-    geom_free(shell);
-    return GEOSGeom_createCompoundCurve_r(h, holes, count);
+    Geom **rings = room((count + 1) * sizeof *rings);
+    rings[0] = shell;
+    if (count) memcpy(rings + 1, holes, count * sizeof *holes);
+    Geom *made = curve_of(h, CURVEPOLYGON, rings, count + 1);
+    free(rings);
+    return made;
 }
 
 // Reading geometries.
 
 static const char *const TYPE_NAMES[] = { "Point", "LineString", "LinearRing", "Polygon", "MultiPoint", "MultiLineString",
-                                          "MultiPolygon", "GeometryCollection" };
+                                          "MultiPolygon", "GeometryCollection", "CircularString", "CompoundCurve", "CurvePolygon", "MultiCurve", "MultiSurface" };
 API int GEOSGeomTypeId_r(H h, const Geom *g) { (void)h; return g->type; }
 API char *GEOSGeomType_r(H h, const Geom *g) { (void)h; return strdup(TYPE_NAMES[g->type]); }
 API int GEOSGetSRID_r(H h, const Geom *g) { (void)h; return g->srid; }
@@ -260,22 +308,26 @@ API char GEOSHasZ_r(H h, const Geom *g) { (void)h; return any_z(g); }
 API char GEOSHasM_r(H h, const Geom *g) { (void)h; return any_m(g); }
 API int GEOSGeom_getDimensions_r(H h, const Geom *g) { (void)h; return dimension(g); }
 API int GEOSGeom_getCoordinateDimension_r(H h, const Geom *g) { (void)h; return 2 + any_z(g) + any_m(g); }
-API int GEOSGetNumGeometries_r(H h, const Geom *g) { (void)h; return is_collection(g) ? (int)g->parts : 1; }
+/// To whoever asks, the parts of these two curves are no geometries of their own.
+static bool is_many(const Geom *g) { return is_collection(g) && g->type != COMPOUND && g->type != CURVEPOLYGON; }
+API int GEOSGetNumGeometries_r(H h, const Geom *g) { (void)h; return is_many(g) ? (int)g->parts : 1; }
 API const Geom *GEOSGetGeometryN_r(H h, const Geom *g, int n) {
     if (n < 0 || n >= GEOSGetNumGeometries_r(h, g)) { fail(h, ILLEGAL "Index out of range"); return NULL; }
-    return is_collection(g) ? g->children[n] : g;
+    return is_many(g) ? g->children[n] : g;
 }
 API int GEOSGetNumInteriorRings_r(H h, const Geom *g) {
-    if (g->type != POLYGON) { fail(h, ILLEGAL "Argument is not a Polygon"); return -1; }
+    if (g->type == CURVEPOLYGON) return (int)g->parts - 1;
+    if (g->type != POLYGON) { fail(h, ILLEGAL "Argument is not a Surface"); return -1; }
     return (int)g->parts - 1;
 }
 API const Geom *GEOSGetInteriorRingN_r(H h, const Geom *g, int n) {
-    if (g->type != POLYGON) { fail(h, ILLEGAL "Invalid argument (must be a Polygon)"); return NULL; }
+    if (g->type != POLYGON && g->type != CURVEPOLYGON) { fail(h, ILLEGAL "Invalid argument (must be a Surface)"); return NULL; }
     if (n < 0 || n + 1 >= (int)g->parts) { fail(h, ILLEGAL "Index out of range"); return NULL; }
-    return &g->rings[n + 1];
+    return g->type == POLYGON ? &g->rings[n + 1] : g->children[n + 1];
 }
 API const Geom *GEOSGetExteriorRing_r(H h, const Geom *g) {
-    if (g->type != POLYGON) { fail(h, ILLEGAL "Invalid argument (must be a Polygon)"); return NULL; }
+    if (g->type != POLYGON && g->type != CURVEPOLYGON) { fail(h, ILLEGAL "Invalid argument (must be a Surface)"); return NULL; }
+    if (g->type == CURVEPOLYGON) return g->children[0];
     return &g->rings[0];
 }
 API int GEOSGetNumCoordinates_r(H h, const Geom *g) {
@@ -285,11 +337,11 @@ API int GEOSGetNumCoordinates_r(H h, const Geom *g) {
     return count;
 }
 API const GEOSCoordSequence *GEOSGeom_getCoordSeq_r(H h, const Geom *g) {
-    if (g->type > RING) { fail(h, ILLEGAL "Geometry must be a Point or LineString"); return NULL; }
+    if (g->type > RING && g->type != ARCS) { fail(h, ILLEGAL "Geometry must be a Point or LineString"); return NULL; }
     return g;
 }
 static bool want_line(H h, const Geom *g) {
-    if (g->type == LINE || g->type == RING) return true;
+    if (g->type == LINE || g->type == RING || g->type == ARCS) return true;
     fail(h, ILLEGAL "Argument is not a SimpleCurve");
     return false;
 }
@@ -319,11 +371,15 @@ API int GEOSGeomGetZ_r(H h, const Geom *g, double *value) { return point_ordinat
 API int GEOSGeomGetM_r(H h, const Geom *g, double *value) { return point_ordinate(h, g, g->m, 0, value); }
 
 API char GEOSisClosed_r(H h, const Geom *g) {
-    if (g->type == MULTILINE) {
+    if (g->type == COMPOUND) {
+        const double *start = curve_end(g, false), *end = curve_end(g, true);
+        return start && start[0] == end[0] && start[1] == end[1];
+    }
+    if (g->type == MULTILINE || g->type == MULTICURVE) {
         for (uint32_t i = 0; i < g->parts; i++) if (!GEOSisClosed_r(h, g->children[i])) return 0;
         return g->parts > 0;
     }
-    if (g->type != LINE && g->type != RING) { fail(h, ILLEGAL "Argument is not a Curve, MultiLineString, or MultiCurve"); return 2; }
+    if (g->type != LINE && g->type != RING && g->type != ARCS) { fail(h, ILLEGAL "Argument is not a Curve, MultiLineString, or MultiCurve"); return 2; }
     return g->count ? ends_meet(g) : g->type == RING;
 }
 

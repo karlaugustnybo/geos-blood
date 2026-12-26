@@ -204,27 +204,29 @@ static char relate_pattern(H h, const Geom *a, const Geom *b, const char *patter
     return 1;
 }
 
-API char GEOSDisjoint_r(H h, const Geom *a, const Geom *b) { char met = intersects(h, a, b); return met == FAILED ? FAILED : !met; }
-API char GEOSIntersects_r(H h, const Geom *a, const Geom *b) { return intersects(h, a, b); }
-API char GEOSTouches_r(H h, const Geom *a, const Geom *b) { return touches(h, a, b); }
-API char GEOSCrosses_r(H h, const Geom *a, const Geom *b) { return crosses(h, a, b); }
-API char GEOSOverlaps_r(H h, const Geom *a, const Geom *b) { return overlaps(h, a, b); }
-API char GEOSContains_r(H h, const Geom *a, const Geom *b) { return covers(h, a, b, true); }
-API char GEOSWithin_r(H h, const Geom *a, const Geom *b) { return covers(h, b, a, true); }
-API char GEOSCovers_r(H h, const Geom *a, const Geom *b) { return covers(h, a, b, false); }
-API char GEOSCoveredBy_r(H h, const Geom *a, const Geom *b) { return covers(h, b, a, false); }
-API char GEOSEquals_r(H h, const Geom *a, const Geom *b) { return equals(h, a, b); }
-API char *GEOSRelate_r(H h, const Geom *a, const Geom *b) { return relate(h, a, b, ODD_ENDS); }
+API char GEOSDisjoint_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); char met = intersects(h, a, b); return met == FAILED ? FAILED : !met; }
+API char GEOSIntersects_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return intersects(h, a, b); }
+API char GEOSTouches_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return touches(h, a, b); }
+API char GEOSCrosses_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return crosses(h, a, b); }
+API char GEOSOverlaps_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return overlaps(h, a, b); }
+API char GEOSContains_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return covers(h, a, b, true); }
+API char GEOSWithin_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return covers(h, b, a, true); }
+API char GEOSCovers_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return covers(h, a, b, false); }
+API char GEOSCoveredBy_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return covers(h, b, a, false); }
+API char GEOSEquals_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return equals(h, a, b); }
+API char *GEOSRelate_r(H h, const Geom *a, const Geom *b) { NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL); return relate(h, a, b, ODD_ENDS); }
 API char *GEOSRelateBoundaryNodeRule_r(H h, const Geom *a, const Geom *b, int rule) {
+    NO_CURVES(h, a, NULL); NO_CURVES(h, b, NULL);
     if (rule < ODD_ENDS || rule > ONE_END) { fail(h, "Invalid boundary node rule"); return NULL; }
     return relate(h, a, b, rule);
 }
-API char GEOSRelatePattern_r(H h, const Geom *a, const Geom *b, const char *pattern) { return relate_pattern(h, a, b, pattern); }
+API char GEOSRelatePattern_r(H h, const Geom *a, const Geom *b, const char *pattern) { NO_CURVES(h, a, 2); NO_CURVES(h, b, 2); return relate_pattern(h, a, b, pattern); }
 API char GEOSRelatePatternMatch_r(H h, const char *matrix, const char *pattern) { return matches(h, matrix, pattern); }
 
 // Prepared geometries. Every geometry keeps its index, so there is nothing to prepare but that.
 
 API GEOSPreparedGeometry *GEOSPrepare_r(H h, const Geom *g) {
+    NO_CURVES(h, g, NULL);
     if (!g) return NULL;
     shape_with_dots(g);
     if (trapped(h)) return NULL;
@@ -233,18 +235,19 @@ API GEOSPreparedGeometry *GEOSPrepare_r(H h, const Geom *g) {
     return prepared;
 }
 API void GEOSPreparedGeom_destroy_r(H h, const GEOSPreparedGeometry *p) { (void)h; free((void *)p); }
-API char GEOSPreparedDisjoint_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return GEOSDisjoint_r(h, p->geometry, g); }
-API char GEOSPreparedIntersects_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return intersects(h, p->geometry, g); }
-API char GEOSPreparedTouches_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return touches(h, p->geometry, g); }
-API char GEOSPreparedCrosses_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return crosses(h, p->geometry, g); }
-API char GEOSPreparedOverlaps_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return overlaps(h, p->geometry, g); }
-API char GEOSPreparedContains_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return covers(h, p->geometry, g, true); }
-API char GEOSPreparedWithin_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return covers(h, g, p->geometry, true); }
-API char GEOSPreparedCovers_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return covers(h, p->geometry, g, false); }
-API char GEOSPreparedCoveredBy_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return covers(h, g, p->geometry, false); }
-API char GEOSPreparedContainsProperly_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return contains_properly(h, p->geometry, g); }
-API char *GEOSPreparedRelate_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { return relate(h, p->geometry, g, ODD_ENDS); }
+API char GEOSPreparedDisjoint_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return GEOSDisjoint_r(h, p->geometry, g); }
+API char GEOSPreparedIntersects_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return intersects(h, p->geometry, g); }
+API char GEOSPreparedTouches_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return touches(h, p->geometry, g); }
+API char GEOSPreparedCrosses_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return crosses(h, p->geometry, g); }
+API char GEOSPreparedOverlaps_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return overlaps(h, p->geometry, g); }
+API char GEOSPreparedContains_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return covers(h, p->geometry, g, true); }
+API char GEOSPreparedWithin_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return covers(h, g, p->geometry, true); }
+API char GEOSPreparedCovers_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return covers(h, p->geometry, g, false); }
+API char GEOSPreparedCoveredBy_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return covers(h, g, p->geometry, false); }
+API char GEOSPreparedContainsProperly_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, 2); return contains_properly(h, p->geometry, g); }
+API char *GEOSPreparedRelate_r(H h, const GEOSPreparedGeometry *p, const Geom *g) { NO_CURVES(h, g, NULL); return relate(h, p->geometry, g, ODD_ENDS); }
 API char GEOSPreparedRelatePattern_r(H h, const GEOSPreparedGeometry *p, const Geom *g, const char *pattern) {
+    NO_CURVES(h, g, 2);
     return relate_pattern(h, p->geometry, g, pattern);
 }
 
