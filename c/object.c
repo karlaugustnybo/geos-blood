@@ -210,7 +210,7 @@ static void copy_coordinates(Geom *to, const Geom *from) {
 Geom *geom_clone(const Geom *g) {
     Geom *copy;
     if (g->type == POLYGON) {
-        uint32_t few[8], *counts = g->parts <= 8 ? few : room(g->parts * sizeof *counts);
+        uint32_t few[8] = {0}, *counts = g->parts <= 8 ? few : room(g->parts * sizeof *counts);
         for (uint32_t r = 0; r < g->parts; r++) counts[r] = g->rings[r].count;
         copy = polygon_new(g->parts, counts, g->has_z, g->has_m);
         if (counts != few) free(counts);

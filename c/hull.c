@@ -155,7 +155,6 @@ API Geom *GEOSMinimumClearanceLine_r(H h, const Geom *g) {
 /// do. False if it is anything else.
 static bool point_inside_few(const Geom *g, Point *place) {
     // Rounded as there.
-#pragma STDC FP_CONTRACT OFF
     enum { FEW = 24 };
     if (g->type != POLYGON || g->parts != 1 || g->count > FEW || !is_finite(g)) return false;
     const Point *points = (const Point *)g->xy;

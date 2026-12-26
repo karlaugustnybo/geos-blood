@@ -11,4 +11,5 @@ case $(uname) in
     Darwin) library=bin/libgeos_c.1.dylib; flags="-Wl,-dead_strip -install_name @rpath/libgeos_c.1.dylib" ;;
     *) library=bin/libgeos_c.so.1; flags="-Wl,--gc-sections -Wl,-soname,libgeos_c.so.1 -lm -lpthread" ;;
 esac
-${CC:-cc} -std=c11 -Wall -Wextra -O2 -fPIC -fvisibility=hidden -shared c/[!b]*.c ${EXTRA:-} bin/libgeometry_parts.a -o "$library" $flags
+# No fused operations but those asked for by name, so that every compiler gives the same numbers.
+${CC:-cc} -std=gnu11 -ffp-contract=off -Wall -Wextra -O2 -fPIC -fvisibility=hidden -shared c/[!b]*.c ${EXTRA:-} bin/libgeometry_parts.a -o "$library" $flags
