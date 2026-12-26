@@ -1,0 +1,332 @@
+// Lines cut to a rectangle, joined end to end, and snapped to points.
+namespace geometry
+
+/// Add the parts of the lines inside `bounds`. What runs along its border is left out.
+pub fn clip_lines(lines: Area, bounds: Box, mut points: Vec<Point>, mut ends: Vec<u64>) {
+    for line in 1..lines.rings.len() {
+        let is_open = false
+        for i in lines.rings[line - 1] + 1..lines.rings[line] {
+            let from = lines.points[i - 1]
+            let to = lines.points[i]
+            if from == to { continue }
+            if clip_segment(from, to, bounds) is .Some(part) {
+                let (start, end) = part
+                if start != end {
+                    if is_open && start != from { ends.push(points.len()); is_open = false }
+                    if !is_open { points.push(start) }
+                    points.push(end)
+                    is_open = end == to
+                    if !is_open { ends.push(points.len()) }
+                    continue
+                }
+            }
+            if is_open { ends.push(points.len()); is_open = false }
+        }
+        if is_open { ends.push(points.len()) }
+    }
+}
+
+/// The part of a segment in the open rectangle, with its ends on the border as exact as they can be.
+priv fn clip_segment(from: Point, to: Point, bounds: Box) -> Option<(Point, Point)> {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let enter = 0.0
+    let leave = 1.0
+    let start = from
+    let end = to
+    let sides: [(f64, f64, f64, bool); 4] = [
+        (from.x, dx, bounds.min_x, true), (-from.x, -dx, -bounds.max_x, true)
+        (from.y, dy, bounds.min_y, false), (-from.y, -dy, -bounds.max_y, false)
+    ]
+    for side in 0u64..4 {
+        // Inside is where `at` is above `low`.
+        let (at, step, low, is_x) = sides[side]
+        let to_at = at + step
+        if at <= low && to_at <= low { return .None }
+        if at >= low && to_at >= low { continue }
+        let fraction = (low - at) / step
+        let sign = if side % 2 == 0 { 1.0 } else { -1.0 }
+        let place = if is_x { Point { x: low * sign, y: from.y + fraction * dy } } else { Point { x: from.x + fraction * dx, y: low * sign } }
+        if at < low {
+            if fraction > enter { enter = fraction; start = place }
+        } else {
+            if fraction < leave { leave = fraction; end = place }
+        }
+    }
+    if enter < leave { .Some((start, end)) } else { .None }
+}
+
+/// An end of a line, for joining lines: half 2i leaves line i at its start and half 2i + 1 at its end.
+@derive(Copy)
+priv struct TrackEnd {
+    at: Point
+    /// Where the line goes from there.
+    target: Point
+    half: u64
+}
+
+/// Lines to be joined, by where their ends meet.
+priv struct Joints {
+    ends: Vec<TrackEnd>
+    /// For each half its place in `ends`.
+    places: Vec<u64>
+    /// For each place in `ends` the first and the end of those at the same point.
+    starts: Vec<u64>
+    stops: Vec<u64>
+    done: Vec<bool>
+}
+
+/// Join lines that meet end to end where no others do. Fills `order` with lines, each as twice its number plus one
+/// if it runs backwards, and `starts` with where each joined line starts in it, and the end. Lines must not start
+/// with a repeated point or be of a single one. If `is_directed`, lines keep their direction.
+pub fn merge_lines(lines: Area, is_directed: bool, mut order: Vec<u64>, mut starts: Vec<u64>) {
+    let count = lines.rings.len() - 1
+    let ends = Vec.with_capacity<TrackEnd>(2 * count)
+    for line in 0..count {
+        let first = lines.rings[line]
+        let last = lines.rings[line + 1] - 1
+        ends.push(TrackEnd { at: lines.points[first], target: lines.points[first + 1], half: 2 * line })
+        ends.push(TrackEnd { at: lines.points[last], target: lines.points[last - 1], half: 2 * line + 1 })
+    }
+    ends.sort_by({ (a: TrackEnd, b: TrackEnd) -> Ordering =>
+        if a.at.x < b.at.x { .Less } else if a.at.x > b.at.x { .Greater }
+        else if a.at.y < b.at.y { .Less } else if a.at.y > b.at.y { .Greater }
+        else if ray_before(a.at, a.target, b.target) { .Less } else if ray_before(a.at, b.target, a.target) { .Greater }
+        else { a.half.cmp(b.half) }
+    })
+    let joints = Joints {
+        places: Vec.filled<u64>(2 * count, 0), starts: Vec.filled<u64>(2 * count, 0), stops: Vec.filled<u64>(2 * count, 0)
+        done: Vec.filled<bool>(count, false), ends: ends
+    }
+    let from: u64 = 0
+    while from < 2 * count {
+        let end = from + 1
+        while end < 2 * count && joints.ends[end].at == joints.ends[from].at { end += 1 }
+        for i in from..end {
+            joints.places[joints.ends[i].half] = i
+            joints.starts[i] = from
+            joints.stops[i] = end
+        }
+        from = end
+    }
+    starts.push(0)
+    // First from where lines cannot go on, then around the loops that are left.
+    for only_ends in [true, false] {
+        for i in 0..2 * count {
+            let half = joints.ends[i].half
+            if joints.done[half / 2] || (is_directed && half % 2 == 1) { continue }
+            if only_ends && joints.follower(half, is_directed) is .Some(_) { continue }
+            joints.follow(half, is_directed, mut order)
+            starts.push(order.len())
+        }
+    }
+}
+
+/// The half that goes on from where the line of `half` ends when it is followed from the other end to this one.
+priv fn Joints.follower(joints: Joints, half: u64, is_directed: bool) -> Option<u64> {
+    let place = joints.places[half]
+    let start = joints.starts[place]
+    if joints.stops[place] - start != 2 { return .None }
+    let other = joints.ends[if place == start { start + 1 } else { start }].half
+    if is_directed && (other ^ half) & 1 == 0 { return .None }
+    .Some(other)
+}
+
+priv fn Joints.follow(mut joints: Joints, from: u64, is_directed: bool, mut order: Vec<u64>) {
+    let first = order.len()
+    let backwards: u64 = 0
+    let half = from
+    while !joints.done[half / 2] {
+        joints.done[half / 2] = true
+        order.push(half)
+        backwards += half & 1
+        if joints.follower(half ^ 1, is_directed) is .Some(next) { half = next } else { break }
+    }
+    // Most lines keep their direction.
+    if 2 * backwards > order.len() - first {
+        for i in 0..(order.len() - first + 1) / 2 {
+            let last = order.len() - 1 - i
+            let swapped = order[first + i] ^ 1
+            order[first + i] = order[last] ^ 1
+            order[last] = swapped
+        }
+    }
+}
+
+/// Snap a line to points, of which no two are alike. In turn each point first takes the place of the vertex nearest
+/// to it, if that is nearer than `tolerance` and no vertex is there yet. Then those that are at no vertex are put
+/// into the nearest edge that near. Fills `origins` with where the points of the result are from: a place in
+/// `line`, or its length plus one in `targets`.
+pub fn snap_line(line: [Point], targets: [Point], tolerance: f64, mut origins: Vec<u64>) {
+    let count = line.len()
+    let is_closed = count > 1 && line[0] == line[count - 1]
+    let points = [p for p in line]
+    let own = [i for i in 0..count]
+    let vertices = Vertices.new(if is_closed { count - 1 } else { count }, points)
+    for target in 0..targets.len() {
+        if vertices.nearest(points, targets[target], tolerance) is .Some(leaf) {
+            let i = vertices.items[leaf]
+            points[i] = targets[target]
+            own[i] = count + target
+            box_tree_grow(vertices.items.len(), leaf, box_of_segment(points[i], points[i]), mut vertices.boxes)
+        }
+    }
+    if is_closed { own[count - 1] = own[0]; points[count - 1] = points[0] }
+    if count < 2 { for origin in own { origins.push(origin) }; return }
+    let edges = EdgeChains.new(points, own)
+    for target in 0..targets.len() { edges.take_in(targets[target], count + target, tolerance) }
+    let at: u64 = 0
+    while true {
+        origins.push(edges.origins[at])
+        if at == count - 1 { break }
+        at = edges.next[at]
+    }
+}
+
+/// A tree over the places that vertices have or have had.
+priv struct Vertices {
+    boxes: Vec<Box>
+    items: Vec<u64>
+}
+
+priv fn Vertices.new(count: u64, points: [Point]) -> Vertices {
+    let boxes = Vec.filled<Box>(box_tree_size(count), BOX_EMPTY)
+    let items = Vec.filled<u64>(count, 0)
+    box_tree_build([box_of_segment(points[i], points[i]) for i in 0..count], [i for i in 0..count], mut boxes, mut items)
+    Vertices { boxes: boxes, items: items }
+}
+
+/// The leaf of the vertex nearest to a point, the first of equals. Nothing if one is at the point.
+priv fn Vertices.nearest(vertices: Vertices, points: [Point], p: Point, tolerance: f64) -> Option<u64> {
+    let tree = BoxTree.view_of(vertices.boxes, vertices.items)
+    let least = tolerance
+    let nearest: Option<u64> = .None
+    let cursor = tree.cursor(Box { min_x: p.x - tolerance, min_y: p.y - tolerance, max_x: p.x + tolerance, max_y: p.y + tolerance })
+    while true {
+        let leaf = tree.next(mut cursor)
+        if leaf == tree.items.len() { break }
+        let i = tree.items[leaf]
+        if points[i] == p { return .None }
+        let distance = distance_of(p, points[i])
+        if distance < least || (distance == least && nearest is .Some(other) && i < tree.items[other]) { least = distance; nearest = .Some(leaf) }
+    }
+    nearest
+}
+
+/// A line whose edges are parted as points are put in, with a tree over the edges it had first.
+priv struct EdgeChains {
+    points: Vec<Point>
+    origins: Vec<u64>
+    /// The point after each one. A chain is of the points from one of the first to the next.
+    next: Vec<u64>
+    previous: Vec<u64>
+    boxes: Vec<Box>
+    items: Vec<u64>
+    /// For each of the first edges its leaf.
+    leaves: Vec<u64>
+    count: u64
+}
+
+priv fn EdgeChains.new(points: [Point], origins: [u64]) -> EdgeChains {
+    let count = points.len() - 1
+    let boxes = Vec.filled<Box>(box_tree_size(count), BOX_EMPTY)
+    let items = Vec.filled<u64>(count, 0)
+    box_tree_build([box_of_segment(points[i], points[i + 1]) for i in 0..count], [i for i in 0..count], mut boxes, mut items)
+    let leaves = Vec.filled<u64>(count, 0)
+    for leaf in 0..count { leaves[items[leaf]] = leaf }
+    EdgeChains {
+        points: [p for p in points], origins: [origin for origin in origins], next: [i + 1 for i in 0..count + 1]
+        previous: [if i == 0 { 0 } else { i - 1 } for i in 0..count + 1]
+        boxes: boxes, items: items, leaves: leaves, count: count
+    }
+}
+
+/// Put a point into the edge nearest to it, unless it is at a vertex or none is near enough.
+priv fn EdgeChains.take_in(mut edges: EdgeChains, p: Point, origin: u64, tolerance: f64) {
+    let near = Box { min_x: p.x - tolerance, min_y: p.y - tolerance, max_x: p.x + tolerance, max_y: p.y + tolerance }
+    let least = tolerance
+    let found: Option<(u64, u64)> = .None
+    let chain: u64 = 0
+    {
+        let tree = BoxTree.view_of(edges.boxes, edges.items)
+        let cursor = tree.cursor(near)
+        while true {
+            let leaf = tree.next(mut cursor)
+            if leaf == edges.count { break }
+            let first = edges.items[leaf]
+            let at = first
+            while true {
+                let after = edges.next[at]
+                let a = edges.points[at]
+                let b = edges.points[after]
+                if a == p || b == p { return }
+                let distance = segment_distance(p, a, b)
+                if distance < least || (distance == least && found is .Some((_, other)) && first < chain) {
+                    least = distance
+                    found = .Some((leaf, at))
+                    chain = first
+                }
+                if after == first + 1 { break }
+                at = after
+            }
+        }
+    }
+    if found is .Some((leaf, at)) {
+        let before = edges.side_for(p, at)
+        let added = edges.points.len()
+        let after = edges.next[before]
+        edges.points.push(p)
+        edges.origins.push(origin)
+        edges.next.push(after)
+        edges.previous.push(before)
+        edges.next[before] = added
+        edges.previous[after] = added
+        // The edges beside a corner that is nearest are near it too, so that the box of either is as good.
+        box_tree_grow(edges.count, leaf, box_of_segment(p, p), mut edges.boxes)
+        if before != at { edges.grow_chain(before, p) }
+    }
+}
+
+/// The point after which to put `p`, which is nearest to the edge from `at` on. If it is nearest to a corner it
+/// goes on the side of that where the line turns less.
+priv fn EdgeChains.side_for(edges: EdgeChains, p: Point, at: u64) -> u64 {
+    let after = edges.next[at]
+    let near = nearest_on_segment(p, edges.points[at], edges.points[after])
+    let corner = if near == edges.points[after] { after } else if near == edges.points[at] { at } else { return at }
+    let is_closed = edges.points[0] == edges.points[edges.count]
+    let is_end = corner == 0 || corner == edges.count
+    if is_end && !is_closed { return at }
+    let into = if is_end { edges.previous[edges.count] } else { edges.previous[corner] }
+    let out = if is_end { 0u64 } else { corner }
+    let v = edges.points[corner]
+    let first = segment_distance(v, p, edges.points[edges.next[out]])
+    if first < segment_distance(v, edges.points[into], p) { into } else { out }
+}
+
+/// Make the box of the chain that `at` is in hold a point.
+priv fn EdgeChains.grow_chain(mut edges: EdgeChains, at: u64, p: Point) {
+    let first = at
+    while first >= edges.count { first = edges.previous[first] }
+    box_tree_grow(edges.count, edges.leaves[first], box_of_segment(p, p), mut edges.boxes)
+}
+
+/// The first point that two segments share, or nothing: of an overlap, an end of the second one if it is in the first.
+pub fn segment_meeting(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+    if !boxes_meet(box_of_segment(a, b), box_of_segment(c, d)) { return .None }
+    let c_side = orientation(a, b, c)
+    let d_side = orientation(a, b, d)
+    let a_side = orientation(c, d, a)
+    let b_side = orientation(c, d, b)
+    if c_side * d_side > 0 || a_side * b_side > 0 { return .None }
+    if c_side == 0 && d_side == 0 {
+        let has_c = on_segment(c, a, b)
+        let has_d = on_segment(d, a, b)
+        if !(has_c && has_d) && on_segment(a, c, d) && on_segment(b, c, d) { return .Some(a) }
+        return if has_c { .Some(c) } else if has_d { .Some(d) } else { .None }
+    }
+    if a_side == 0 { return .Some(a) }
+    if b_side == 0 { return .Some(b) }
+    if c_side == 0 { return .Some(c) }
+    if d_side == 0 { return .Some(d) };
+    .Some(crossing_point(a, b, c, d))
+}

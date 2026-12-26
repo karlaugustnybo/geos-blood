@@ -131,7 +131,8 @@ pub fn BoxTree.view_of(boxes: [Box], items: [u64]) -> BoxTree {
 pub fn box_tree_build(leaves: [Box], values: [u64], mut boxes: [Box], mut items: [u64]) {
     assert values.len() == leaves.len()
     assert items.len() == leaves.len()
-    let order = hilbert_order(leaves)
+    // One node holds a few leaves in any order, so they keep their own.
+    let order = if leaves.len() <= 2 * FANOUT { [i for i in 0..leaves.len()] } else { hilbert_order(leaves) }
     for i in 0..leaves.len() {
         boxes[i] = leaves[order[i]]
         items[i] = values[order[i]]
@@ -168,6 +169,16 @@ pub fn box_tree_fill(count: u64, mut boxes: [Box]) {
     }
 }
 
+/// Make a leaf, by its place, and all above it hold another box too.
+pub fn box_tree_grow(count: u64, leaf: u64, more: Box, mut boxes: [Box]) {
+    let (starts, levels) = levels_of(count)
+    let node = leaf
+    for level in 0..levels {
+        boxes[starts[level] + node] = box_union(boxes[starts[level] + node], more)
+        node = node / FANOUT
+    }
+}
+
 @inline
 priv fn box_of_boxes(parts: [Box]) -> Box {
     let low = std.simd.f64x4.splat(std.f64.INFINITY)
@@ -193,7 +204,7 @@ priv fn grid_of(low: f64, high: f64, min: f64, max: f64) -> u64 {
 
 /// The place of a cell of the 2^16 by 2^16 grid along the Hilbert curve.
 @inline
-priv fn hilbert(column: u64, row: u64) -> u64 {
+pub fn hilbert(column: u64, row: u64) -> u64 {
     let place: u64 = 0
     let state: u64 = 0
     for step in 0..4 {

@@ -602,3 +602,58 @@ pub fn offset_curve(line: [geometry.Point], distance: f64, quarter: u64, join: u
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
     1
 }
+
+/// The parts of lines and areas in a rectangle. Answers 2 if the areas are not valid.
+@export("geos_clip")
+pub fn clip_to(
+    line_points: [geometry.Point], line_rings: [u64], line_polygons: [u64], line_boxes: [geometry.Box], line_items: [u64],
+    area_points: [geometry.Point], area_rings: [u64], area_polygons: [u64], area_boxes: [geometry.Box], area_items: [u64],
+    bounds: [geometry.Box], window: [geometry.Box], to: u64
+) -> u64 {
+    let parts = geometry.Parts.new()
+    let areas = geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items)
+    let clipper = geometry.Clipper.new()
+    if geometry.clip(areas, window[0], mut clipper, mut parts.areas) != .Done { return 2 }
+    let lines = geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
+    geometry.clip_lines(lines, window[0], mut parts.line_points, mut parts.lines)
+    provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }
+    1
+}
+
+/// Join lines end to end: `order` has room for one entry a line, and `starts` for one more. Answers how many
+/// lines there are now, plus one. See `merge_lines`.
+@export("geos_merge_lines")
+pub fn merge_lines(points: [geometry.Point], rings: [u64], polygons: [u64], is_directed: u32, mut order: [u64], mut starts: [u64]) -> u64 {
+    let lines = geometry.Area.new(points, rings, polygons, geometry.BOX_ALL, [], [])
+    let found_order: Vec<u64> = []
+    let found_starts: Vec<u64> = []
+    geometry.merge_lines(lines, is_directed != 0, mut found_order, mut found_starts)
+    for i in 0..found_order.len() { order[i] = found_order[i] }
+    for i in 0..found_starts.len() { starts[i] = found_starts[i] }
+    found_starts.len()
+}
+
+/// Snap a line to points. `origins` has room for one entry for each point of both. Answers how many
+/// points the line has now, plus one. See `snap_line`.
+@export("geos_snap")
+pub fn snap(line: [geometry.Point], targets: [geometry.Point], tolerance: f64, mut origins: [u64]) -> u64 {
+    let found: Vec<u64> = []
+    geometry.snap_line(line, targets, tolerance, mut found)
+    for i in 0..found.len() { origins[i] = found[i] }
+    1 + found.len()
+}
+
+/// Where two segments, given by their four ends, first meet. Answers 1 if they do, 2 if not.
+@export("geos_segment_meeting")
+pub fn segment_meeting(ends: [geometry.Point], mut place: [geometry.Point]) -> u64 {
+    if geometry.segment_meeting(ends[0], ends[1], ends[2], ends[3]) is .Some(p) { place[0] = p; return 1 }
+    2
+}
+
+/// 1 if the third point is left of the line through the others, 2 if it is on it and 3 if it is right.
+@export("geos_side")
+pub fn side(three: [geometry.Point]) -> u64 { (2 - geometry.orientation(three[0], three[1], three[2])).to_u64() }
+
+/// The place along a Hilbert curve through a square of 65,536 cells a side.
+@export("geos_hilbert")
+pub fn hilbert_place(column: u64, row: u64) -> u64 { geometry.hilbert(column, row) }
