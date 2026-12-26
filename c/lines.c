@@ -11,6 +11,8 @@ uint64_t geos_side(const Point *, size_t);
 uint64_t geos_hilbert(uint64_t column, uint64_t row);
 uint64_t geos_edges_at(LAYER_TYPES, const Box *, size_t, double x, double y, double reach, uint64_t *, size_t);
 
+API Geom *GEOSMakeValid_r(H h, const Geom *g);
+
 API Geom *GEOSClipByRect_r(H h, const Geom *g, double min_x, double min_y, double max_x, double max_y) {
     if (!(min_x < max_x) || !(min_y < max_y)) { fail(h, "IllegalArgumentException: Clipping rectangle must be non-empty"); return NULL; }
     Box window = { min_x, min_y, max_x, max_y };
@@ -19,9 +21,15 @@ API Geom *GEOSClipByRect_r(H h, const Geom *g, double min_x, double min_y, doubl
     if (shape->dimension > 0 && boxes_meet(shape->box, window)) {
         uint64_t done = geos_clip(LAYER(shape->lines), LAYER(shape->areas), &shape->box, 1, &window, 1, TO(&answer));
         if (done != 1) {
-            if (!trapped(h)) fail(h, "TopologyException: side location conflict. This can occur if the input geometry is invalid.");
+            bool is_broken = trapped(h);
             bag_drop(&answer.areas); bag_drop(&answer.lines);
-            return NULL;
+            if (is_broken) return NULL;
+            // Polygons that cross themselves have no inside to clip until they are repaired.
+            Geom *right = is_valid(g) ? NULL : GEOSMakeValid_r(h, g);
+            if (!right) { fail(h, "TopologyException: side location conflict. This can occur if the input geometry is invalid."); return NULL; }
+            Geom *made = GEOSClipByRect_r(h, right, min_x, min_y, max_x, max_y);
+            geom_free(right);
+            return made;
         }
     }
     for (uint32_t i = 0; i < answer.lines.count; i++) bag_add(&answer.areas, answer.lines.items[i]);
