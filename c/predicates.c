@@ -35,8 +35,36 @@ static uint64_t matrix_by_rule(const Geom *a, const Geom *b, uint64_t any, uint6
 enum { ODD_ENDS = 1, ONE_END = 4 };
 static uint64_t matrix_of(const Geom *a, const Geom *b, uint64_t any, uint64_t all) { return matrix_by_rule(a, b, any, all, ODD_ENDS); }
 
+static char intersects(H h, const Geom *a, const Geom *b);
+
+/// Add what is known of a geometry with coordinates that are not finite: single points, and lines between them.
+static void add_known(const Geom *g, Bag *known) {
+    if (is_collection(g)) { for (uint32_t i = 0; i < g->parts; i++) add_known(g->children[i], known); return; }
+    if (is_finite(g)) { if (!is_empty(g)) bag_add(known, geom_clone(g)); return; }
+    if (g->type == POLYGON) { for (uint32_t i = 0; i < g->parts; i++) add_known(&g->rings[i], known); return; }
+    for (uint32_t start = 0, end; start < g->count; start = end + 1) {
+        for (end = start; end < g->count && isfinite(g->xy[2 * end]) && isfinite(g->xy[2 * end + 1]);) end++;
+        if (end == start) continue;
+        Geom *run = leaf_new(end - start == 1 ? POINT : LINE, end - start, false, false);
+        memcpy(run->xy, g->xy + 2 * (size_t)start, (size_t)(end - start) * 16);
+        bag_add(known, run);
+    }
+}
+
+/// What has coordinates that are not finite meets whatever its known parts meet. It is never known to cover
+/// anything, or to be covered.
+static char known_parts_meet(H h, const Geom *a, const Geom *b) {
+    Bag of_a = { 0 }, of_b = { 0 };
+    add_known(a, &of_a); add_known(b, &of_b);
+    Geom *known_a = bag_close_as(&of_a, COLLECTION), *known_b = bag_close_as(&of_b, COLLECTION);
+    char answer = intersects(h, known_a, known_b);
+    geom_free(known_a); geom_free(known_b);
+    return answer;
+}
+
 static char intersects(H h, const Geom *a, const Geom *b) {
-    if (!boxes_meet(box_of(a), box_of(b)) || !is_finite(a) || !is_finite(b)) return 0;
+    if (!boxes_meet(box_of(a), box_of(b))) return 0;
+    if (!is_finite(a) || !is_finite(b)) return known_parts_meet(h, a, b);
     if (a->type == POINT) { const Geom *other = a; a = b; b = other; }
     if (b->type == POINT && a->type == POINT) return 1;
     const Shape *s = shape_of(a);
@@ -90,7 +118,8 @@ static char touches(H h, const Geom *a, const Geom *b) {
 }
 
 static char crosses(H h, const Geom *a, const Geom *b) {
-    if (!boxes_meet(box_of(a), box_of(b)) || !is_finite(a) || !is_finite(b)) return 0;
+    if (!boxes_meet(box_of(a), box_of(b))) return 0;
+    if (!is_finite(a) || !is_finite(b)) return dimension(a) == dimension(b) ? 0 : known_parts_meet(h, a, b);
     int first = shape_of(a)->dimension, second = shape_of(b)->dimension;
     if (first == second && first != 1) return 0;
     uint64_t m;

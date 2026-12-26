@@ -56,8 +56,7 @@ pub fn Graph.next_around(graph: Graph, half: u64) -> u64 {
     graph.spokes[if place == graph.fan_ends[node] { graph.fans[node] } else { place }].half
 }
 
-/// Order the pieces around each node. Pieces that are the same edge become one, and those that then have the
-/// same on both sides, and are no line, fall away.
+/// Order the pieces around each node. Pieces that are the same edge become one.
 pub fn Graph.new(strands: Strands, move network: Network) -> Graph {
     let graph = Graph.fan_out(strands, network)
     let is_gone = Vec.filled<bool>(graph.right.len(), false)
@@ -67,10 +66,21 @@ pub fn Graph.new(strands: Strands, move network: Network) -> Graph {
         if weight.a != 0 { weight.lines = weight.lines & 11 }
         if weight.b != 0 { weight.lines = weight.lines & 7 }
         graph.network.list[number].weight = weight
-        if weight.a == 0 && weight.b == 0 && weight.lines == 0 { is_gone[number] = true }
     }
     graph.leave_out(is_gone)
     graph
+}
+
+/// Let pieces that have the same on both sides, and are no line, fall away.
+pub fn Graph.leave_out_level(mut graph: Graph) {
+    let is_gone: Vec<bool> = []
+    for number in 0..graph.right.len() {
+        let weight = graph.network.list[number].weight
+        if weight.a != 0 || weight.b != 0 || weight.lines != 0 || graph.is_gone(number) { continue }
+        if is_gone.len() == 0 { is_gone = Vec.filled<bool>(graph.right.len(), false) }
+        is_gone[number] = true
+    }
+    if is_gone.len() > 0 { graph.leave_out(is_gone) }
 }
 
 /// Order the pieces around each node, and no more. `places` is for `leave_out` to fill.
@@ -184,7 +194,8 @@ priv struct Corner {
     at: u64
 }
 
-/// Work out how deep the sides of all pieces and rings are.
+/// Work out how deep the sides of all pieces and rings are, and then let level pieces fall away. They have to
+/// be there until then: they hold the parts of a ring together, and the depth of a part leaves out its own rings.
 pub fn Graph.find_depths(mut graph: Graph, strands: Strands, index: StrandIndex) {
     let nodes = graph.network.nodes.len()
     let pieces = graph.network.list.len()
@@ -266,6 +277,7 @@ pub fn Graph.find_depths(mut graph: Graph, strands: Strands, index: StrandIndex)
         let weight = strands.list[graph.network.whole_rings[i]].weight
         graph.ring_right.push(if graph.ring_is_ccw[i] { outside } else { deeper(outside, weight, -1) })
     }
+    graph.leave_out_level()
 }
 
 /// Move the corner to a point between the ends of the piece if one is farther out.

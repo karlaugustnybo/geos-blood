@@ -624,6 +624,8 @@ pub fn clip_to(
     let areas = geometry.Area.new(area_points, area_rings, area_polygons, bounds[0], area_boxes, area_items)
     let clipper = geometry.Clipper.new()
     if geometry.clip(areas, window[0], mut clipper, mut parts.areas) != .Done { return 2 }
+    // What is all inside stays as it was.
+    if geometry.box_union(areas.bounds, window[0]) != window[0] { parts.areas.turn_clockwise() }
     let lines = geometry.Area.new(line_points, line_rings, line_polygons, bounds[0], line_boxes, line_items)
     geometry.clip_lines(lines, window[0], mut parts.line_points, mut parts.lines)
     provide { std.Unsafe } { provide { Taker } { give_parts(to, parts) } }

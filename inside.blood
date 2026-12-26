@@ -116,6 +116,11 @@ pub fn farthest_inside(areas: Area, others: Option<Shape>, wanted_tolerance: f64
     let tolerance = if wanted_tolerance > 0.0 { wanted_tolerance } else { lesser(width, height) / 1000.0 }
     let farthest = Farthest { areas: areas, others: others }
     let search = Search.new()
+    if others.is_none() && areas.rings.len() == 2 {
+        if middle_of_corners(areas.points[0..areas.points.len() - 1]) is .Some(middle) {
+            return (middle, farthest.nearest(middle, mut search))
+        }
+    }
     let best = farthest.cell(area_point_inside(areas), 0.0, mut search)
     // The most promising cell is always first: a heap by the most a cell can have.
     let heap: Vec<Cell> = []
@@ -143,6 +148,44 @@ pub fn farthest_inside(areas: Area, others: Option<Shape>, wanted_tolerance: f64
         }
     }
     (best.middle, farthest.nearest(best.middle, mut search))
+}
+
+/// The middle of the largest circle in a triangle or a convex quadrilateral. It touches three sides, so it is
+/// where the lines that halve two corners next to each other meet. `.None` for any other ring.
+priv fn middle_of_corners(ring: [Point]) -> Option<Point> {
+    let count = ring.len()
+    if count != 3 && count != 4 { return .None }
+    let turn = orientation(ring[0], ring[1], ring[2])
+    if turn == 0 { return .None }
+    for i in 1..count { if orientation(ring[i], ring[(i + 1) % count], ring[(i + 2) % count]) != turn { return .None } }
+    // Clockwise, for that is the order in which GEOS prefers one of equals.
+    let corners = [ring[if turn > 0 { (count - i) % count } else { i }] for i in 0..count]
+    let best: Option<Point> = .None
+    let most: f64 = 0.0
+    for i in 0..count {
+        let p = corners[i]
+        let q = corners[(i + 1) % count]
+        let (p_x, p_y) = halving(corners[(i + count - 1) % count], p, q)
+        let (q_x, q_y) = halving(p, q, corners[(i + 2) % count])
+        let along = ((q.x - p.x) * q_y - (q.y - p.y) * q_x) / (p_x * q_y - p_y * q_x)
+        let middle = Point { x: p.x + along * p_x, y: p.y + along * p_y }
+        let least = std.f64.INFINITY
+        for side in 0..count { least = lesser(least, segment_distance(middle, corners[side], corners[(side + 1) % count])) }
+        let is_in = true
+        for side in 0..count { if orientation(corners[side], corners[(side + 1) % count], middle) > 0 { is_in = false } }
+        if is_in && least > most * (1.0 + 1e-12) {
+            best = .Some(middle)
+            most = least
+        }
+    }
+    best
+}
+
+/// The way that halves the corner at p.
+priv fn halving(a: Point, p: Point, b: Point) -> (f64, f64) {
+    let to_a = std.f64.sqrt((a.x - p.x) * (a.x - p.x) + (a.y - p.y) * (a.y - p.y))
+    let to_b = std.f64.sqrt((b.x - p.x) * (b.x - p.x) + (b.y - p.y) * (b.y - p.y))
+    ((a.x - p.x) / to_a + (b.x - p.x) / to_b, (a.y - p.y) / to_a + (b.y - p.y) / to_b)
 }
 
 /// Whether some circle in polygons is wider than this, by more than a thousandth.

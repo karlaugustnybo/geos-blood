@@ -129,6 +129,7 @@ pub fn coverage_union(lines: Area, areas: Area, mut parts: Parts) -> Outcome {
     }
     let strands = kept_runs(whole, is_kept)
     let graph = Graph.new(strands, cut_strands(strands, cuts_at_shared_points(strands)))
+    graph.leave_out_level()
     if graph.is_broken { return .NotValid }
     for number in 0..graph.right.len() { graph.right[number] = right_of(graph.network.list[number].weight) }
     for number in graph.network.whole_rings {

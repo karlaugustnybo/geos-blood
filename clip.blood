@@ -226,6 +226,25 @@ priv fn shrink_to_vertices(area: Area, spans: [Span], bounds: Box, reach: f64) -
     shrunk
 }
 
+/// Turn what `clip` made clockwise, holes the other way, and let each shell start at its leftmost point, the
+/// lowest of those. GEOS answers so.
+pub fn Clipped.turn_clockwise(mut clipped: Clipped) {
+    for polygon in 1..clipped.polygons.len() {
+        let shell = clipped.polygons[polygon - 1]
+        for ring in shell..clipped.polygons[polygon] {
+            let start = clipped.rings[ring]
+            let count = clipped.rings[ring + 1] - start - 1
+            let first = start
+            if ring == shell {
+                for i in start + 1..start + count { if is_lower_left(clipped.points[i], clipped.points[first]) { first = i } }
+            }
+            let turned = [clipped.points[start + (first - start + count - i) % count] for i in 0..count]
+            for i in 0..count { clipped.points[start + i] = turned[i] }
+            clipped.points[start + count] = turned[0]
+        }
+    }
+}
+
 priv fn copy_all(area: Area, mut result: Clipped) {
     for polygon in 1..area.polygons.len() {
         for ring in area.polygons[polygon - 1]..area.polygons[polygon] {

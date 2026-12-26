@@ -87,7 +87,7 @@ static void say_trimmed(Text *t, double value, int precision) {
 }
 
 static void say_padded(Text *t, double value, int precision) {
-    if (!isfinite(value)) { say_trimmed(t, value, precision); return; }
+    if (!isfinite(value)) { say(t, isnan(value) ? "nan" : value > 0 ? "inf" : "-inf"); return; }
     grow(t, 340 + (size_t)precision);
     size_t from = t->length;
     t->length += (size_t)snprintf(t->text + from, 340 + (size_t)precision, "%.*f", precision, value);
@@ -197,9 +197,7 @@ static void take_points(Bytes *b, Geom *g, uint32_t from, uint32_t count) {
     }
 }
 
-enum { FIXED_RING_MIN = 4 };
-
-/// Close each ring that does not end where it starts, and give it at least four points.
+/// Close each ring that does not end where it starts.
 Geom *polygon_repaired(const Geom *g) {
     uint32_t *counts = room(g->parts * sizeof *counts);
     for (uint32_t r = 0; r < g->parts; r++) {
@@ -208,7 +206,6 @@ Geom *polygon_repaired(const Geom *g) {
         if (!ring->count) continue;
         size_t last = 2 * ((size_t)ring->count - 1);
         if (ring->xy[0] != ring->xy[last] || ring->xy[1] != ring->xy[last + 1]) counts[r]++;
-        if (counts[r] < FIXED_RING_MIN) counts[r] = FIXED_RING_MIN;
     }
     Geom *made = polygon_new(g->parts, counts, g->has_z, g->has_m);
     for (uint32_t r = 0; r < g->parts; r++) {
@@ -308,7 +305,7 @@ static Geom *read_wkb(Bytes *b, int depth) {
             bag_add(&bag, child);
         }
         g = bag_close_as(&bag, type == 4 ? MULTIPOINT : type == 5 ? MULTILINE : type == 6 ? MULTIPOLYGON : COLLECTION);
-        g->has_z |= has_z;
+        if (count) g->has_z |= has_z;
         g->has_m |= has_m;
     }
     g->srid = srid;
@@ -581,7 +578,7 @@ static Geom *read_leaf(Reader *r, int type, Points p) {
         if (type == RING && r->fix && p.count) {
             const double *first = p.values, *last = p.values + 4 * (size_t)(p.count - 1);
             bool open = first[0] != last[0] || first[1] != last[1];
-            uint32_t want = p.count + open < FIXED_RING_MIN ? FIXED_RING_MIN : p.count + open;
+            uint32_t want = p.count + open;
             Geom *s = sequence_new(want, p.z, p.m);
             store(s, &p, 0, 0, p.count);
             for (uint32_t i = p.count; i < want; i++) store(s, &p, 0, i, 1);
@@ -631,7 +628,7 @@ static Geom *read_body(Reader *r, int type, Points form) {
         if (!take_char(r, ')')) { complain(r, "word"); bag_drop(&bag); return NULL; }
     }
     Geom *g = bag_close_as(&bag, type);
-    g->has_z |= form.z;
+    if (g->parts) g->has_z |= form.z;
     g->has_m |= form.m;
     return g;
 }
