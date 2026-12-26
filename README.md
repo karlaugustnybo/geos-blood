@@ -35,6 +35,13 @@ mean; the median is 3.4x), and the lowest is a tie.
 One thread on an Apple M1. The times include Shapely's own share, which is the same on both sides and most of the last row.
 [BENCHMARKS.md](BENCHMARKS.md) has every case.
 
+## Download
+
+[Releases](https://github.com/karlaugustnybo/geos-blood/releases) have the built library for macOS arm64, Linux x86-64 and Linux
+arm64, with the C headers and the wrapper for batches. For Shapely, run
+`./shapely_wheel.sh` in the unpacked folder and install the wheel it makes. macOS blocks libraries that a browser
+downloaded; `xattr -dr com.apple.quarantine <folder>` lets this one through.
+
 ## Build
 
 Needs Blood 0.0.24, a C compiler and, for Shapely, pkg-config and [uv](https://docs.astral.sh/uv/). On Linux, Blood also needs
