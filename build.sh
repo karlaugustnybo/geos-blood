@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 mkdir -p bin
 blood=${BLOOD:-blood}
-# Full LTO, because with Blood 0.0.24 thin LTO does not inline checked functions from one file into another.
+# Full LTO, because thin LTO came out 2% slower on average with Blood 0.0.25.
 "$blood" build . --emit staticlib --release --lto full --emit-header bin/parts.h -o bin/libgeometry_parts.a
 # The header of the batch functions: what the compiler wrote, without the parts that are only for c/.
 sed -e '/ geos_/d' -e 's/PARTS_H/GEOMETRY_H/' bin/parts.h > include/geometry.h
